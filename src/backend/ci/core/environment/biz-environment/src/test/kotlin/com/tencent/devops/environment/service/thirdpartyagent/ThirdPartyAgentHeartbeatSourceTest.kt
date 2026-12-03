@@ -13,6 +13,7 @@ import com.tencent.devops.environment.pojo.enums.AgentType
 import com.tencent.devops.environment.pojo.enums.NodeType
 import com.tencent.devops.environment.pojo.thirdpartyagent.HeartbeatResponse
 import com.tencent.devops.environment.pojo.thirdpartyagent.create.AgentPropsSource
+import com.tencent.devops.environment.service.thirdpartyagent.v2.NoopAgentV2Hooks
 import com.tencent.devops.model.environment.tables.records.TEnvironmentThirdpartyAgentRecord
 import com.tencent.devops.model.environment.tables.records.TNodeRecord
 import io.mockk.every
@@ -39,7 +40,7 @@ class ThirdPartyAgentHeartbeatSourceTest {
         nodeDao = nodes,
         envDao = mockk(),
         agentPipelineRefDao = mockk(),
-        slaveGatewayService = mockk(),
+        slaveGatewayService = mockk { every { getCollectorManifestUrl(null) } returns null },
         thirdPartyAgentHeartbeatUtils = mockk(relaxUnitFun = true),
         client = mockk(),
         objectMapper = mockk(),
@@ -54,7 +55,8 @@ class ThirdPartyAgentHeartbeatSourceTest {
         agentShareProjectDao = mockk(),
         thirdPartyAgentActionDao = mockk(),
         thirdPartAgentService = mockk(),
-        envService = mockk()
+        envService = mockk(),
+        agentV2Hooks = NoopAgentV2Hooks()
     )
     private val agent = TEnvironmentThirdpartyAgentRecord().apply {
         id = 200L

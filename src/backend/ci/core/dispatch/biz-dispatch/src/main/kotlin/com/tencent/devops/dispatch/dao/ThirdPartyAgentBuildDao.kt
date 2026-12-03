@@ -1429,4 +1429,56 @@ class ThirdPartyAgentBuildDao {
         } else {
             DSL.noCondition()
         }
+
+    /**
+     * 仅回退仍由原 Agent 认领且未完成的任务，防止迟到的响应覆盖改派后的新状态。
+     * 明确未送达时恢复原排队顺序，启动超时则重新计时。
+     */
+    fun rollbackQueueBuild(
+        dslContext: DSLContext,
+        id: Long,
+        agentId: String,
+        restoreUpdatedTime: LocalDateTime? = null
+    ): Boolean {
+        with(TDispatchThirdpartyAgentBuild.T_DISPATCH_THIRDPARTY_AGENT_BUILD) {
+            val now = LocalDateTime.now()
+            val step = dslContext.update(this)
+                .set(STATUS, PipelineTaskStatus.QUEUE.status)
+                .set(UPDATED_TIME, restoreUpdatedTime ?: now)
+            if (restoreUpdatedTime == null) {
+                step.set(
+                    TIME_INTERVAL,
+                    field("TIMESTAMPDIFF(SECOND, {0}, {1})", Long::class.java, CREATED_TIME, now)
+                )
+            }
+            return step.where(ID.eq(id))
+                .and(AGENT_ID.eq(agentId))
+                .and(STATUS.eq(PipelineTaskStatus.RUNNING.status))
+                .execute() == 1
+        }
+    }
+
+    /**
+     * 扫描停留在 QUEUE 超过指定秒数的滞留构建所属 (projectId, agentId, isDocker)，供 V2 兜底协调器补推。
+     */
+    data class StaleTarget(val id: Long, val projectId: String, val agentId: String, val docker: Boolean)
+
+    fun listStaleQueueTargets(
+        dslContext: DSLContext,
+        olderThanSeconds: Long,
+        limit: Int = 200,
+        afterId: Long = 0L
+    ): List<StaleTarget> {
+        with(TDispatchThirdpartyAgentBuild.T_DISPATCH_THIRDPARTY_AGENT_BUILD) {
+            val cutoff = LocalDateTime.now().minusSeconds(olderThanSeconds)
+            return dslContext.select(ID, PROJECT_ID, AGENT_ID, DOCKER_INFO.isNotNull)
+                .from(this)
+                .where(STATUS.eq(PipelineTaskStatus.QUEUE.status))
+                .and(UPDATED_TIME.lt(cutoff))
+                .and(ID.gt(afterId))
+                .orderBy(ID.asc())
+                .limit(limit)
+                .fetch { StaleTarget(it.value1(), it.value2(), it.value3(), it.value4()) }
+        }
+    }
 }

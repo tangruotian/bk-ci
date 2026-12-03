@@ -28,27 +28,28 @@
 package com.tencent.devops.environment.service.thirdpartyagent
 
 import com.tencent.devops.common.api.enums.AgentStatus
+import com.tencent.devops.common.api.pojo.agent.UpgradeItem
 import com.tencent.devops.common.api.util.PageUtil
 import com.tencent.devops.common.api.util.Watcher
 import com.tencent.devops.common.client.Client
+import com.tencent.devops.common.api.util.HashUtil
 import com.tencent.devops.common.redis.RedisLock
 import com.tencent.devops.common.redis.RedisOperation
-import com.tencent.devops.common.util.LoopUtil
 import com.tencent.devops.environment.dao.thirdpartyagent.ThirdPartyAgentDao
 import com.tencent.devops.environment.pojo.AgentUpgradeType
 import com.tencent.devops.environment.pojo.enums.AgentType
 import com.tencent.devops.environment.service.thirdpartyagent.upgrade.AgentPropsScope
 import com.tencent.devops.environment.service.thirdpartyagent.upgrade.AgentScope
 import com.tencent.devops.environment.service.thirdpartyagent.upgrade.ProjectScope
+import com.tencent.devops.environment.service.thirdpartyagent.v2.AgentV2Hooks
 import com.tencent.devops.model.environment.tables.records.TEnvironmentThirdpartyAgentRecord
 import com.tencent.devops.project.api.service.ServiceProjectTagResource
 import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.context.annotation.Lazy
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
-import kotlin.math.ceil
-import kotlin.math.max
 import kotlin.math.min
 
 @Component
@@ -60,7 +61,9 @@ class AgentUpgradeJob @Autowired constructor(
     private val dslContext: DSLContext,
     private val thirdPartyAgentDao: ThirdPartyAgentDao,
     private val client: Client,
-    private val projectScope: ProjectScope
+    private val projectScope: ProjectScope,
+    @Lazy
+    private val agentV2Hooks: AgentV2Hooks
 ) {
     companion object {
         private val logger = LoggerFactory.getLogger(AgentUpgradeJob::class.java)
@@ -96,9 +99,24 @@ class AgentUpgradeJob @Autowired constructor(
             watcher.start("listCanUpdateAgents")
             val canUpgradeAgents = listCanUpdateAgents(maxParallelCount) ?: return
 
-            if (canUpgradeAgents.isNotEmpty()) {
+            if (canUpgradeAgents.isEmpty()) {
+                agentScope.setCanUpgradeAgents(emptyList())
+            } else {
                 watcher.start("setCanUpgradeAgents")
-                agentScope.setCanUpgradeAgents(canUpgradeAgents.map { it.id })
+                val targetAgentVer = agentPropsScope.getAgentVersion()
+                val targetWorkerVer = agentPropsScope.getWorkerVersion()
+                val maxAgentCount = agentScope.getAgentMaxUpgradeCount()
+                val limitReached = maxAgentCount != null &&
+                    thirdPartyAgentDao.countByMasterVersion(dslContext, targetAgentVer) >= maxAgentCount
+                val v1Ids = agentV2Hooks.handleUpgradeSelection(
+                    candidates = canUpgradeAgents,
+                    targetAgentVer = targetAgentVer,
+                    targetWorkerVer = targetWorkerVer,
+                    upgradeItemResolver = { rec ->
+                        buildUpgradeItemForRecord(rec, targetAgentVer, targetWorkerVer, limitReached)
+                    }
+                )
+                agentScope.setCanUpgradeAgents(v1Ids)
             }
         } catch (ignore: Throwable) {
             logger.warn("update can upgrade agent list failed", ignore)
@@ -128,117 +146,20 @@ class AgentUpgradeJob @Autowired constructor(
             false
         }
 
-        val vo = LoopUtil.LoopVo<Long, MutableSet<TEnvironmentThirdpartyAgentRecord>>(id = 0L, data = HashSet())
-
-        // 对于优先升级的项目的 agent 也一并计入并且放到前面
-        fetchPriorityUpgradeAgents(
-            currentVersion = currentVersion,
-            currentMasterVersion = currentMasterVersion,
-            maxParallelCount = maxParallelCount,
-            agentMasterUpgradeExceed = agentMasterUpgradeExceed,
-            vo = vo
-        )
-        //  经过前面fetchPriorityUpgradeAgents计算后，vo.data.size 不会超过 maxParallelCount，所以不可能小于0
-        val remainingCount = maxParallelCount - vo.data.size
-        // 为了严谨性防止出现负数，仍然把小于判断加入if，杜绝可能出现的情况
-        if (remainingCount <= 0) {
-            return vo.data
-        }
-
-        val limit = min(remainingCount, PageUtil.MAX_PAGE_SIZE) // 取最小的为单次分页查询数量
-
-        vo.id = 0 // 从头开始遍历，避免因为前面取优先升级的agent，而忽略掉的之前可升级的agent
-        vo.thresholdCount = max(ceil(remainingCount / limit.toFloat()).toInt(), vo.thresholdCount) // 循环次数以大为主，防止循环提前退出
-        val metrics = LoopUtil.LoopMetrics(System.currentTimeMillis())
-        do {
-            val m = LoopUtil.doLoop(vo) {
-                /*
-                    2、消除原全量加载在线构建机的逻辑，改为按id增量查询，匹配至单次可升级最大数量即退出循环，
-                    减少全量加载构建机记录带来的内存压力
-                 */
-                val recs = thirdPartyAgentDao.listByStatusGtId(
-                    dslContext = dslContext,
-                    startId = vo.id,
-                    status = okStatus,
-                    limit = limit,
-                    agentType = null
-                )
-                recs.ifEmpty {
-                    vo.finish = true
-                    return@doLoop
-                }.forEach { record ->
-                    vo.id = max(vo.id, record.id)
-                    if (checkProjectRouter(record.projectId, record.agentType == AgentType.CREATE.name)) {
-                        if (checkCanUpgrade(
-                                goAgentCurrentVersion = currentMasterVersion,
-                                workCurrentVersion = currentVersion,
-                                agentMasterUpgradeExceed = agentMasterUpgradeExceed,
-                                record = record
-                            )
-                        ) {
-                            vo.data.add(record)
-                        }
-                    }
-                    if (vo.data.size >= remainingCount) {
-                        vo.finish = true
-                        return@doLoop
-                    }
-                }
-            }
-            metrics.add(m)
-        } while (!vo.finish)
-
-        logger.info("listCanUpdateAgents|metrics: $metrics, tc=${vo.thresholdCount}, agent_size: ${vo.data.size}")
-        return vo.data
-    }
-
-    @Suppress("NestedBlockDepth", "LongMethod")
-    private fun fetchPriorityUpgradeAgents(
-        currentVersion: String,
-        currentMasterVersion: String,
-        maxParallelCount: Int,
-        agentMasterUpgradeExceed: Boolean,
-        vo: LoopUtil.LoopVo<Long, MutableSet<TEnvironmentThirdpartyAgentRecord>>,
-    ) {
-        val priorityUpgradeProjects = mutableSetOf<String>()
-        priorityUpgradeProjects.addAll(projectScope.fetchInPriorityUpgradeProject(AgentUpgradeType.GO_AGENT))
-        priorityUpgradeProjects.addAll(projectScope.fetchInPriorityUpgradeProject(AgentUpgradeType.WORKER))
-        if (priorityUpgradeProjects.isNotEmpty()) {
-            return
-        }
-        val limit = min(maxParallelCount, PageUtil.MAX_PAGE_SIZE)
-        val metrics = LoopUtil.doLoop(vo) {
-            val upImportOKAgents = thirdPartyAgentDao.listByStatusAndProjectGtId(
-                dslContext = dslContext,
-                projects = priorityUpgradeProjects,
-                status = okStatus,
-                startId = vo.id,
-                limit = limit,
-                agentType = null
+        val priority = projectScope.fetchInPriorityUpgradeProject(AgentUpgradeType.GO_AGENT).toSet() +
+            projectScope.fetchInPriorityUpgradeProject(AgentUpgradeType.WORKER)
+        val routers = mutableMapOf<String, Boolean>()
+        // 先扫优先项目，再补普通项目。过滤窗口内、暂停中的机器后才占用额度，游标始终随原始页推进。
+        return selectUpgradeCandidates(maxParallelCount, priority, { projects, cursor ->
+            thirdPartyAgentDao.listByStatusAndProjectGtId(
+                dslContext, okStatus, projects, cursor, min(PageUtil.MAX_PAGE_SIZE, MAX_UPGRADE_AGENT_COUNT), null
             )
-            upImportOKAgents.ifEmpty {
-                vo.finish = true
-                return@doLoop
-            }.forEach { agentRecord ->
-                vo.id = max(vo.id, agentRecord.id)
-                if (checkProjectRouter(agentRecord.projectId, agentRecord.agentType == AgentType.CREATE.name)
-                    && checkCanUpgrade(
-                        goAgentCurrentVersion = currentMasterVersion,
-                        workCurrentVersion = currentVersion,
-                        agentMasterUpgradeExceed = agentMasterUpgradeExceed,
-                        record = agentRecord
-                    )
-                ) {
-                    vo.data.add(agentRecord)
-                }
-                // 查询完所有数据 立即退出
-                if (vo.data.size == maxParallelCount) {
-                    vo.finish = true
-                    return@doLoop
-                }
-            }
+        }) { record ->
+            val routed = record.agentType == AgentType.CREATE.name ||
+                routers.getOrPut(record.projectId) { checkProjectRouter(record.projectId, false) }
+            routed && checkCanUpgrade(currentMasterVersion, currentVersion, agentMasterUpgradeExceed, record) &&
+                agentV2Hooks.canSelectUpgrade(record, currentMasterVersion, currentVersion)
         }
-        logger.info("fetchPriorityUpgradeAgents|metrics: $metrics, agent_size: ${vo.data.size}")
     }
 
     private fun checkProjectRouter(projectId: String, createMode: Boolean): Boolean {
@@ -268,12 +189,12 @@ class AgentUpgradeJob @Autowired constructor(
             val res = when (type) {
                 AgentUpgradeType.GO_AGENT -> {
                     // 如果存在稳定版本则不参与升级
-                    !agentPropsScope.checkInReleaseVersion(record.masterVersion.trim()) &&
-                            goAgentCurrentVersion.trim() != record.masterVersion.trim()
+                    !agentPropsScope.checkInReleaseVersion(record.masterVersion?.trim().orEmpty()) &&
+                            goAgentCurrentVersion.trim() != record.masterVersion?.trim().orEmpty()
                 }
 
                 AgentUpgradeType.WORKER -> {
-                    workCurrentVersion.trim() != record.version.trim()
+                    workCurrentVersion.trim() != record.version?.trim().orEmpty()
                 }
 
                 AgentUpgradeType.JDK -> {
@@ -321,4 +242,63 @@ class AgentUpgradeJob @Autowired constructor(
         // 校验是否在优先升级的项目列表中，如果不在里面并且优先升级项目的列表为空也允许Agent升级。
         return projectScope.checkInPriorityUpgradeProjectOrEmpty(projectId, type)
     }
+
+    private fun buildUpgradeItemForRecord(
+        record: TEnvironmentThirdpartyAgentRecord,
+        goAgentCurrentVersion: String,
+        workCurrentVersion: String,
+        limitReached: Boolean
+    ): UpgradeItem {
+        val agentId = HashUtil.encodeLongId(record.id)
+        fun allowed(type: AgentUpgradeType): Boolean =
+            (type == AgentUpgradeType.WORKER || !limitReached) &&
+                !agentScope.checkLockUpgrade(agentId, type) && checkProjectUpgrade(record.projectId, type)
+
+        val props = agentPropsScope.parseAgentProps(record.agentProps)
+        val upgradeAgent = allowed(AgentUpgradeType.GO_AGENT) &&
+            !agentPropsScope.checkInReleaseVersion(record.masterVersion?.trim().orEmpty()) &&
+            goAgentCurrentVersion.trim() != record.masterVersion?.trim().orEmpty()
+        val upgradeWorker = allowed(AgentUpgradeType.WORKER) &&
+            workCurrentVersion.trim() != record.version?.trim().orEmpty()
+        val currentJdkVer = agentPropsScope.getJdkVersion(record.os, props?.arch)?.ifBlank { null }
+        val upgradeJdk = currentJdkVer != null &&
+            allowed(AgentUpgradeType.JDK) &&
+            (props?.jdkVersion.isNullOrEmpty() ||
+                ((props?.jdkVersion?.size ?: 0) > 2 && currentJdkVer.trim() != props!!.jdkVersion.last().trim()))
+        val currentDockerMd5 = agentPropsScope.getDockerInitFileMd5(record.os)
+        val upgradeDockerInit = !currentDockerMd5.isNullOrBlank() &&
+            props?.dockerInitFileInfo?.needUpgrade == true &&
+            props.dockerInitFileInfo.fileMd5.isNotBlank() &&
+            props.dockerInitFileInfo.fileMd5.trim() != currentDockerMd5.trim() &&
+            allowed(AgentUpgradeType.DOCKER_INIT_FILE)
+        return UpgradeItem(
+            agent = upgradeAgent,
+            worker = upgradeWorker,
+            jdk = upgradeJdk,
+            dockerInitFile = upgradeDockerInit
+        )
+    }
+}
+
+internal fun selectUpgradeCandidates(
+    limit: Int,
+    priority: Set<String>,
+    fetch: (Set<String>, Long) -> List<TEnvironmentThirdpartyAgentRecord>,
+    eligible: (TEnvironmentThirdpartyAgentRecord) -> Boolean
+): List<TEnvironmentThirdpartyAgentRecord> {
+    val selected = mutableListOf<TEnvironmentThirdpartyAgentRecord>()
+    for (projects in listOf(priority, emptySet()).distinct()) {
+        var cursor = 0L
+        while (selected.size < limit) {
+            val page = fetch(projects, cursor)
+            if (page.isEmpty() || page.last().id <= cursor) break
+            cursor = page.last().id
+            for (record in page) {
+                if (projects.isEmpty() && record.projectId in priority) continue
+                if (eligible(record)) selected.add(record)
+                if (selected.size == limit) return selected
+            }
+        }
+    }
+    return selected
 }

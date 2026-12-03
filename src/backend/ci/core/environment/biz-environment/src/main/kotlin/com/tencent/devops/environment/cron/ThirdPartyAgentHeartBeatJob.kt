@@ -43,11 +43,13 @@ import com.tencent.devops.environment.dao.thirdpartyagent.ThirdPartyAgentDao
 import com.tencent.devops.environment.pojo.enums.NodeStatus
 import com.tencent.devops.environment.service.NodeWebsocketService
 import com.tencent.devops.environment.service.thirdpartyagent.ThirdPartAgentService
+import com.tencent.devops.environment.service.thirdpartyagent.v2.AgentV2Hooks
 import com.tencent.devops.environment.utils.ThirdPartyAgentHeartbeatUtils
 import org.jooq.DSLContext
 import org.jooq.impl.DSL
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.context.annotation.Lazy
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import java.time.LocalDateTime
@@ -64,7 +66,9 @@ class ThirdPartyAgentHeartBeatJob @Autowired constructor(
     private val redisOperation: RedisOperation,
     private val webSocketDispatcher: WebSocketDispatcher,
     private val nodeWebsocketService: NodeWebsocketService,
-    private val thirdPartAgentService: ThirdPartAgentService
+    private val thirdPartAgentService: ThirdPartAgentService,
+    @Lazy
+    private val agentV2Hooks: AgentV2Hooks
 ) {
 
     @Scheduled(initialDelay = 5000, fixedDelay = 10000)
@@ -105,7 +109,7 @@ class ThirdPartyAgentHeartBeatJob @Autowired constructor(
             vo.finish = true
             return
         }.forEach { record ->
-            if (record.nodeId == null) {
+            if (record.nodeId == null || agentV2Hooks.shouldSkipV1HeartbeatCheck(record)) {
                 vo.id = max(vo.id, record.id)
                 return@forEach
             }
@@ -162,6 +166,9 @@ class ThirdPartyAgentHeartBeatJob @Autowired constructor(
             return
         }.forEach { record ->
             vo.id = max(vo.id, record.id)
+            if (agentV2Hooks.shouldSkipV1HeartbeatCheck(record)) {
+                return@forEach
+            }
             val heartbeatTime = thirdPartyAgentHeartbeatUtils.getHeartbeatTime(record.id, record.projectId)
                 ?: return@forEach
             val escape = System.currentTimeMillis() - heartbeatTime

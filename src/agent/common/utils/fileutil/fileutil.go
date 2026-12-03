@@ -103,23 +103,7 @@ func GetPid(file string) (int, error) {
 }
 
 func WriteString(file, str string) error {
-	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE, os.ModePerm)
-	if os.IsNotExist(err) {
-		f, err = os.Create(file)
-	}
-	if err != nil {
-		return err
-	}
-
-	if err = f.Truncate(0); err != nil {
-		return err
-	}
-
-	if _, err = f.WriteString(str); err != nil {
-		return err
-	}
-
-	return nil
+	return os.WriteFile(file, []byte(str), os.ModePerm)
 }
 
 func Unzip(archive, target string) error {
@@ -142,7 +126,7 @@ func Unzip(archive, target string) error {
 	for _, file := range reader.File {
 		// 清理文件名中的路径遍历字符
 		cleanName := filepath.Clean(file.Name)
-		
+
 		// 构建完整路径并获取绝对路径
 		path := filepath.Join(absTarget, cleanName)
 		absPath, err := filepath.Abs(path)

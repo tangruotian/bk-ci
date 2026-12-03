@@ -242,7 +242,8 @@ func TestNewRunnerWithEvent(t *testing.T) {
 }
 
 func TestListContainersParse(t *testing.T) {
-	lines := "id1\tname1\t2024-01-01 00:00:00 +0000 UTC\trunning\tUp 1 hour\nid2\tname2\t2024-01-02 00:00:00 +0000 UTC\texited\tExited (0)"
+	lines := "id1\tname1\t2024-01-01 00:00:00 +0000 UTC\trunning\tUp 1 hour\n" +
+		"id2\tname2\t2024-01-02 00:00:00 +0000 UTC\texited\tExited (0)"
 	_ = lines
 	// parsing is indirectly tested via the split logic: keep a smoke test on tab count
 	parts := len([]rune(lines))
@@ -301,7 +302,10 @@ func TestClassifyStreamLevel(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := classifyStreamLevel(tt.isStderr, tt.runErr, tt.output, tt.args); got != tt.want {
-				t.Errorf("classifyStreamLevel(%v, %v, %q, %v) = %q, want %q", tt.isStderr, tt.runErr != nil, tt.output, tt.args, got, tt.want)
+				t.Errorf(
+					"classifyStreamLevel(%v, %v, %q, %v) = %q, want %q",
+					tt.isStderr, tt.runErr != nil, tt.output, tt.args, got, tt.want,
+				)
 			}
 		})
 	}
@@ -320,6 +324,31 @@ func TestLooksLikeWarning(t *testing.T) {
 	for _, tt := range tests {
 		if got := looksLikeWarning(tt.input); got != tt.want {
 			t.Errorf("looksLikeWarning(%q) = %v, want %v", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestContainerRunning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX runtime stub")
+	}
+	dir := t.TempDir()
+	r := NewRunner(dir, nil)
+	r.binary = filepath.Join(dir, "runtime")
+	if err := os.WriteFile(r.binary, []byte(`#!/bin/sh
+test "$1" = ps && test "$2" = --no-trunc || exit 1
+case "$4" in
+    id=live) echo live ;;
+    id=dead) exit 0 ;;
+    *) exit 1 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"live", "dead", "unavailable"} {
+		ok, err := r.ContainerRunning(context.Background(), id)
+		if ok != (id == "live") || (err != nil) != (id == "unavailable") {
+			t.Fatal(id, ok, err)
 		}
 	}
 }

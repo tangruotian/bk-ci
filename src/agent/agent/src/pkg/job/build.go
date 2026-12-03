@@ -133,7 +133,7 @@ func acquireBuildSlot(buildInfo *api.ThirdPartyBuildInfo) buildSlotType {
 	dockerCanRun, normalCanRun := CheckParallelTaskCount()
 
 	if buildInfo.DockerBuildInfo != nil && dockerCanRun {
-		GBuildDockerManager.AddBuild(buildInfo.BuildId, &api.ThirdPartyDockerTaskInfo{
+		GBuildDockerManager.AddBuild(BuildKey(buildInfo), &api.ThirdPartyDockerTaskInfo{
 			ProjectId: buildInfo.ProjectId,
 			BuildId:   buildInfo.BuildId,
 			VmSeqId:   buildInfo.VmSeqId,
@@ -145,37 +145,23 @@ func acquireBuildSlot(buildInfo *api.ThirdPartyBuildInfo) buildSlotType {
 		return buildTypeNone
 	}
 
-	GBuildManager.AddPreInstance(buildInfo.BuildId)
+	GBuildManager.AddPreInstance(BuildKey(buildInfo))
 	return buildTypeNormal
 }
 
 // CheckParallelTaskCount checkParallelTaskCount 检查当前运行的最大任务数
 func CheckParallelTaskCount() (dockerCanRun bool, normalCanRun bool) {
-	// 检查docker任务
-	dockerInstanceCount := GBuildDockerManager.GetInstanceCount()
-	if config.GAgentConfig.DockerParallelTaskCount != 0 &&
-		dockerInstanceCount >= config.GAgentConfig.DockerParallelTaskCount {
-		dockerCanRun = false
-	} else {
-		dockerCanRun = true
-	}
-
-	// 检查普通任务
-	instanceCount := GBuildManager.GetInstanceCount()
-	if config.GAgentConfig.ParallelTaskCount != 0 && instanceCount >= config.GAgentConfig.ParallelTaskCount {
-		normalCanRun = false
-	} else {
-		normalCanRun = true
-	}
-
-	return dockerCanRun, normalCanRun
+	limits := config.Snapshot()
+	dockerCap, normalCap := limits.DockerParallelTaskCount, limits.ParallelTaskCount
+	return dockerCap == 0 || GBuildDockerManager.GetInstanceCount() < dockerCap,
+		normalCap == 0 || GBuildManager.GetInstanceCount()+GBuildManager.GetPreInstancesCount() < normalCap
 }
 
 // runBuild 启动构建
 func runBuild(buildInfo *api.ThirdPartyBuildInfo) error {
 	defer func() {
 		// 防止因为某种场景无法进入构建时也要删除预构建任务，防止产生干扰
-		GBuildManager.DeletePreInstance(buildInfo.BuildId)
+		GBuildManager.DeletePreInstance(BuildKey(buildInfo))
 	}()
 
 	workDir := systemutil.GetWorkDir()
@@ -189,9 +175,13 @@ func runBuild(buildInfo *api.ThirdPartyBuildInfo) error {
 			upgradeWorkerFileVersion := third_components.Worker.DetectWorkerVersion()
 			if err != nil || !strings.HasPrefix(upgradeWorkerFileVersion, "v") {
 				// #5806 宽松判断合法的版本v开头
-				errorMsg := i18n.Localize("AttemptToRestoreFailed", map[string]interface{}{"filename": agentJarPath, "dir": workDir})
+				errorMsg := i18n.Localize("AttemptToRestoreFailed", map[string]interface{}{
+					"filename": agentJarPath,
+					"dir":      workDir,
+				})
 				logs.Error(errorMsg)
 				workerBuildFinish(buildInfo.ToFinish(false, errorMsg, api.RecoverRunFileErrorEnum))
+				return fmt.Errorf("%s", errorMsg)
 			} else { // #5806 替换后修正版本号
 				if third_components.Worker.GetVersion() != upgradeWorkerFileVersion {
 					third_components.Worker.SetVersion(upgradeWorkerFileVersion)
@@ -204,11 +194,13 @@ func runBuild(buildInfo *api.ThirdPartyBuildInfo) error {
 
 			// 丢失 worker 添加退出码
 			exitcode.AddExitError(exitcode.ExitNotWorker, errorMsg)
+			return fmt.Errorf("%s", errorMsg)
 		}
 	}
 
 	runUser := config.GAgentConfig.SlaveUser
 
+	settings := config.Snapshot()
 	goEnv := map[string]string{
 		"DEVOPS_AGENT_VERSION":     config.AgentVersion,
 		"DEVOPS_WORKER_VERSION":    third_components.Worker.GetVersion(),
@@ -219,9 +211,9 @@ func runBuild(buildInfo *api.ThirdPartyBuildInfo) error {
 		"PROJECT_ID":               buildInfo.ProjectId,                  //deprecated
 		"BUILD_ID":                 buildInfo.BuildId,                    //deprecated
 		"VM_SEQ_ID":                buildInfo.VmSeqId,                    //deprecated
-		"DEVOPS_FILE_GATEWAY":      config.GAgentConfig.FileGateway,
+		"DEVOPS_FILE_GATEWAY":      settings.FileGateway,
 		"DEVOPS_GATEWAY":           config.GetGateWay(),
-		"BK_CI_LOCALE_LANGUAGE":    config.GAgentConfig.Language,
+		"BK_CI_LOCALE_LANGUAGE":    settings.Language,
 		"DEVOPS_AGENT_JDK_8_PATH":  third_components.Jdk.Jdk8.GetJavaOrNull(),
 		"DEVOPS_AGENT_JDK_17_PATH": third_components.Jdk.Jdk17.GetJavaOrNull(),
 	}
@@ -231,6 +223,8 @@ func runBuild(buildInfo *api.ThirdPartyBuildInfo) error {
 			return true
 		})
 	}
+	// 使用 agent 当前识别的 IP，避免被同名下发变量覆盖。
+	goEnv["BK_CI_AGENT_IP"] = config.GAgentEnv.GetAgentIp()
 	// #5806 定义临时目录
 	tmpDir, tmpMkErr := systemutil.MkBuildTmpDir()
 	if tmpMkErr != nil {
@@ -255,10 +249,22 @@ func getEncodedBuildInfo(buildInfo *api.ThirdPartyBuildInfo) string {
 	return codedBuildInfo
 }
 
+// BuildKey 对齐服务端幂等键，多 VM 与重试分别占用槽位。
+func BuildKey(b *api.ThirdPartyBuildInfo) string {
+	count := 1
+	if b.ExecuteCount != nil && *b.ExecuteCount > 0 {
+		count = *b.ExecuteCount
+	}
+	return fmt.Sprintf("%s:%s:%d", b.BuildId, b.VmSeqId, count)
+}
+
 func workerBuildFinish(buildInfo *api.ThirdPartyBuildWithStatus) {
 	if buildInfo == nil {
 		logs.Warn("buildInfo not exist")
 		return
+	}
+	if !buildInfo.Success {
+		notifyInfraFailure(buildInfo.DockerBuildInfo != nil, buildInfo)
 	}
 
 	// #5806 防止意外情况没有清理生成的脚本
@@ -276,14 +282,7 @@ func workerBuildFinish(buildInfo *api.ThirdPartyBuildWithStatus) {
 	if buildInfo.Success {
 		time.Sleep(8 * time.Second)
 	}
-	result, err := api.WorkerBuildFinish(buildInfo)
-	if err != nil {
-		logs.WithErrorNoStack(err).Error("send worker build finish failed")
-	}
-	if result.IsNotOk() {
-		logs.Error("send worker build finish failed: ", result.Message)
-	}
-	logs.Info("workerBuildFinish done")
+	reportFinish(buildInfo)
 }
 
 // checkAndDeleteBuildTmpFile 删除可能因为进程中断导致的没有被删除的构建过程临时文件
@@ -317,7 +316,8 @@ func checkAndDeleteBuildTmpFile() {
 				continue
 			}
 			if !(strings.HasPrefix(f.Name(), startScriptFilePrefix) && strings.HasSuffix(f.Name(), startScriptFileSuffix)) &&
-				!(strings.HasPrefix(f.Name(), prepareStartScriptFilePrefix) && strings.HasSuffix(f.Name(), prepareStartScriptFileSuffix)) {
+				!(strings.HasPrefix(f.Name(), prepareStartScriptFilePrefix) &&
+					strings.HasSuffix(f.Name(), prepareStartScriptFileSuffix)) {
 				continue
 			}
 			removeFileThan7Days(workDir, f)
@@ -367,7 +367,7 @@ func getUnixWorkerStartScriptFile(projectId, buildId, vmSeqId string) string {
 
 // CheckRunningJob 校验当前是否有正在跑的任务
 func CheckRunningJob() bool {
-	if GBuildManager.GetPreInstancesCount() > 0 ||
+	if v2InFlight.Load() != 0 || GBuildManager.GetPreInstancesCount() > 0 ||
 		GBuildManager.GetInstanceCount() > 0 ||
 		GBuildDockerManager.GetInstanceCount() > 0 {
 		return true

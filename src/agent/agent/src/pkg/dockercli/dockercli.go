@@ -166,6 +166,20 @@ func (r *Runner) ContainerLogs(ctx context.Context, containerID string) (string,
 	return stdout + stderr, err
 }
 
+// ContainerRunning 用完整容器 ID 区分仍在运行的任务和仅创建、已退出或已清理的容器。
+func (r *Runner) ContainerRunning(ctx context.Context, id string) (bool, error) {
+	out, _, err := r.run(ctx, nil, "ps", "--no-trunc", "--filter", "id="+id, "--format", "{{.ID}}")
+	if err != nil {
+		return false, err
+	}
+	for _, candidate := range strings.Fields(out) {
+		if candidate == id {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (r *Runner) ListContainers(ctx context.Context, all bool) ([]ContainerInfo, error) {
 	args := []string{"ps", "--format", "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}\t{{.State}}\t{{.Status}}"}
 	if all {

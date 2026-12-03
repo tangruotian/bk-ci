@@ -1,0 +1,106 @@
+/*
+ * Tencent is pleased to support the open source community by making BK-CI 蓝鲸持续集成平台 available.
+ *
+ * Copyright (C) 2019 Tencent.  All rights reserved.
+ *
+ * BK-CI 蓝鲸持续集成平台 is licensed under the MIT license.
+ *
+ * A copy of the MIT License is included in this file.
+ */
+
+syntax = "proto3";
+package bkci.agent.tunnel.v1;
+
+option go_package = "github.com/TencentBlueKing/bk-ci/agentprotocol/tunnelv1;tunnelv1";
+
+// FrameType 定义端云双向通道的帧语义类型。
+enum FrameType {
+  FRAME_TYPE_UNSPECIFIED = 0;
+  // 请求帧，端侧与网关均可主动发起，接收方需按同一 request_id 回复 RESP 或流式序列。
+  REQ = 1;
+  // 响应帧，与发起方的 request_id 一一对应。
+  RESP = 2;
+  // 单向事件帧，无需业务层响应。
+  EVENT = 3;
+  // 流式数据分片帧，归属于某一 request_id，按 seq 单调递增。
+  STREAM_DATA = 4;
+  // 流式结束标记帧，标识该 request_id 的流正常或带错结束。
+  STREAM_END = 5;
+  // 取消帧，通知对端立即取消正在执行的 request_id 上下文。
+  CANCEL = 6;
+  // 网关优雅摘流通知帧，携带建议错峰重连随机时间窗口。
+  GOAWAY = 7;
+}
+
+// Envelope 为 WSS Binary Message 与 HTTP 长轮询共用的统一消息信封。
+message Envelope {
+  string request_id = 1;
+  string trace_id = 2;
+  FrameType type = 3;
+  string method = 4;
+  bool payload_is_json = 5;
+  bytes payload = 6;
+  int32 code = 7;
+  string error_msg = 8;
+  int64 deadline_unix_ms = 9;
+  map<string, string> meta = 10;
+  uint32 seq = 11;
+}
+
+// RegisterRequest 为 V2 Agent 建连后发送的首帧注册请求（method = sys.register）。
+message RegisterRequest {
+  string agent_version = 1;
+  string worker_version = 2;
+  string os = 3;
+  string arch = 4;
+  string hostname = 5;
+  string agent_ip = 6;
+  string install_path = 7;
+  string started_user = 8;
+  bytes props_json = 9;
+  bytes running_builds_json = 10;
+  repeated CapabilityRef capabilities = 11;
+  string registry_hash = 12;
+  string host_fingerprint = 13;
+  string transport = 14;
+}
+
+// CapabilityRef 为建连注册时上报的轻量能力索引项，完整 JSON Schema 通过 sys.describe 按需拉取。
+message CapabilityRef {
+  string name = 1;
+  string version = 2;
+  string schema_hash = 3;
+}
+
+// RegisterAck 为网关对 sys.register 的确认响应。
+message RegisterAck {
+  string session_id = 1;
+  string session_token = 2;
+  int64 token_expire_unix_ms = 3;
+  int32 metrics_interval_sec = 4;
+  // 全量初始配置 JSON；当 environment 暂不可用触发降级注册时为空，端侧继续使用本地 LKG 配置。
+  bytes initial_config_json = 5;
+}
+
+// BuildStartAck 为端侧对 ci.build.start 直接派发构建的同步应答。
+message BuildStartAck {
+  enum Decision {
+    // 已接收（含幂等命中）；永久性参数/环境错误同样返回 ACCEPTED 后走 workerBuildFinish 上报失败。
+    ACCEPTED = 0;
+    // 端侧真实并发槽位已满，后台应回退 QUEUE 并设置短周期 busy_hint 等待槽位释放。
+    BUSY = 1;
+    // 临时不可用（如正在执行升级或进程退出排空中），后台回退 QUEUE 稍后重试。
+    RETRY_LATER = 2;
+  }
+  Decision decision = 1;
+  string reason = 2;
+  int32 running_normal = 3;
+  int32 running_docker = 4;
+}
+
+// GoAway 为网关摘流负载，指导端侧在 [reconnect_min_delay_ms, reconnect_max_delay_ms] 内随机重连。
+message GoAway {
+  string reason = 1;
+  int32 reconnect_min_delay_ms = 2;
+  int32 reconnect_max_delay_ms = 3;
+}

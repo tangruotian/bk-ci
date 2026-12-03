@@ -1,13 +1,17 @@
 module github.com/TencentBlueKing/bk-ci/agent
 
-go 1.19
+go 1.27
+
+toolchain go1.27.4
 
 require (
+	github.com/TencentBlueKing/bk-ci/agentprotocol v0.0.0-00010101000000-000000000000
 	github.com/ThinkInAIXYZ/go-mcp v0.2.24
 	// 非稳定库，目前只在windows升级中简单使用且主要做对go-ole的封装简化，大规模使用前需要评估
 	github.com/capnspacehook/taskmaster v0.0.0-20210519235353-1629df7c85e9
 	github.com/creack/pty v1.1.24
 	github.com/gofrs/flock v0.8.1
+	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.0
 	github.com/jaypipes/ghw v0.20.0
 	github.com/kardianos/service v1.2.2
@@ -15,17 +19,19 @@ require (
 	github.com/pkg/errors v0.9.1
 	github.com/shirou/gopsutil/v4 v4.24.5
 	github.com/sirupsen/logrus v1.9.3
+	github.com/thejerf/suture/v4 v4.0.6
+	go.etcd.io/bbolt v1.3.11
 	golang.org/x/net v0.25.0
 	golang.org/x/sync v0.10.0
 	golang.org/x/sys v0.28.0
 	golang.org/x/text v0.21.0
+	google.golang.org/protobuf v1.36.5
 	gopkg.in/ini.v1 v1.67.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 )
 
 require (
 	github.com/go-ole/go-ole v1.2.6 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/jaypipes/pcidb v1.1.1 // indirect
 	github.com/kr/pretty v0.3.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20220913051719-115f729f3c8c // indirect
@@ -48,3 +54,5 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	howett.net/plist v1.0.2-0.20250314012144-ee69052608d9 // indirect
 )
+
+replace github.com/TencentBlueKing/bk-ci/agentprotocol => ../protocol

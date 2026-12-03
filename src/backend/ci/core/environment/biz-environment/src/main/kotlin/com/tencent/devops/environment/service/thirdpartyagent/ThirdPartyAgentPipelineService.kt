@@ -43,11 +43,13 @@ import com.tencent.devops.environment.pojo.thirdpartyagent.pipeline.PipelineCrea
 import com.tencent.devops.environment.pojo.thirdpartyagent.pipeline.PipelineResponse
 import com.tencent.devops.environment.pojo.thirdpartyagent.pipeline.PipelineStatus
 import com.tencent.devops.environment.pojo.thirdpartyagent.pipeline.PipelineType
+import com.tencent.devops.environment.service.thirdpartyagent.v2.AgentV2Hooks
 import com.tencent.devops.model.environment.tables.records.TEnvironmentAgentPipelineRecord
 import com.tencent.devops.model.environment.tables.records.TEnvironmentThirdpartyAgentRecord
 import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 
 // 第三方构建机管道控制，比如命令和文件管道
@@ -56,7 +58,9 @@ class ThirdPartyAgentPipelineService @Autowired constructor(
     private val dslContext: DSLContext,
     private val thirdPartyAgentDao: ThirdPartyAgentDao,
     private val thirdPartyAgentPipelineDao: ThirdPartyAgentPipelineDao,
-    private val objectMapper: ObjectMapper
+    private val objectMapper: ObjectMapper,
+    @Lazy
+    private val agentV2Hooks: AgentV2Hooks
 ) {
 
     fun getPipelines(
@@ -78,10 +82,10 @@ class ThirdPartyAgentPipelineService @Autowired constructor(
         secretKey: String,
         statusResponse: PipelineResponse
     ): Boolean {
-        logger.info("Update the status response $statusResponse of agent $agentId and project $projectId")
+        logger.info("Update pipeline ${statusResponse.seqId} to ${statusResponse.status} for agent $agentId")
         val id = HashUtil.decodeIdToLong(agentId)
         val agentRecord = thirdPartyAgentDao.getAgent(dslContext, id)
-        if (agentRecord == null) {
+        if (agentRecord == null || agentRecord.projectId != projectId) {
             logger.warn("The agent $id of project $projectId is not exist")
             return false
         }
@@ -90,6 +94,7 @@ class ThirdPartyAgentPipelineService @Autowired constructor(
         return thirdPartyAgentPipelineDao.updateStatus(
             dslContext,
             seqId,
+            id,
             statusResponse.status,
             statusResponse.response
         ) == 1
@@ -101,7 +106,7 @@ class ThirdPartyAgentPipelineService @Autowired constructor(
         userId: String,
         create: PipelineCreate
     ): String {
-        logger.info("Schedule agent $nodeId pipeline $create of project $projectId")
+        logger.info("Schedule agent $nodeId pipeline ${create.type} of project $projectId")
         val agentRecord = getAgentByNode(nodeId, projectId)
 
         val seqId = thirdPartyAgentPipelineDao.add(
@@ -112,6 +117,9 @@ class ThirdPartyAgentPipelineService @Autowired constructor(
             PipelineStatus.PENDING,
             objectMapper.writeValueAsString(create)
         )
+        thirdPartyAgentPipelineDao.getPipeline(dslContext, seqId, agentRecord.id)?.let {
+            agentV2Hooks.pushPipelineIfV2(agentRecord, getPipeline(it))
+        }
         return HashUtil.encodeLongId(seqId)
     }
 

@@ -75,6 +75,12 @@ func DoUpgradeAgent() error {
 		return nil
 	}
 
+	if agentChange {
+		if err := VerifyAndBackupAgentBeforeSwap(config.GetClienAgentFile()); err != nil {
+			return err
+		}
+	}
+
 	// Replace files BEFORE killing processes.
 	// macOS allows replacing files that are in use; the running process
 	// keeps the old inode in memory. When the daemon restarts the agent

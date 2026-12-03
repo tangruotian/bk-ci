@@ -1,3 +1,30 @@
+/*
+ * Tencent is pleased to support the open source community by making BK-CI 蓝鲸持续集成平台 available.
+ *
+ * Copyright (C) 2019 Tencent.  All rights reserved.
+ *
+ * BK-CI 蓝鲸持续集成平台 is licensed under the MIT license.
+ *
+ * A copy of the MIT License is included in this file.
+ *
+ *
+ * Terms of the MIT License:
+ * ---------------------------------------------------
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+ * documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+ * LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
 package agentcli
 
 import (
@@ -19,8 +46,9 @@ import (
 )
 
 const (
-	diagStatusOK  = "✓"
-	diagStatusLow = "✗ LOW"
+	agentStatusPath = "/ms/environment/api/buildAgent/agent/thirdPartyAgent/status"
+	diagStatusOK    = "✓"
+	diagStatusLow   = "✗ LOW"
 )
 
 // printHealthChecks runs diagnostic checks and appends results to status output.
@@ -47,7 +75,7 @@ func printHealthChecks(workDir string) {
 		checkEndpoint(
 			msg("Gateway", "网关"),
 			gateway,
-			"/ms/environment/api/buildAgent/agent/thirdPartyAgent/status",
+			agentStatusPath,
 			tlsConfig, proxyFunc, workDir,
 		)
 	}
@@ -66,7 +94,10 @@ func printHealthChecks(workDir string) {
 	printRecentErrorLogs(workDir)
 }
 
-func checkEndpoint(label, host, path string, tlsConfig *tls.Config, proxyFunc func(*http.Request) (*url.URL, error), workDir string) {
+func checkEndpoint(
+	label, host, path string, tlsConfig *tls.Config,
+	proxyFunc func(*http.Request) (*url.URL, error), workDir string,
+) {
 	baseURL := normalizeGateway(host)
 	u, err := url.Parse(baseURL)
 	if err != nil {
@@ -126,11 +157,13 @@ func checkEndpoint(label, host, path string, tlsConfig *tls.Config, proxyFunc fu
 		TLSClientConfig: tlsConfig,
 		Proxy:           proxyFunc,
 	}
-	httpClient := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	httpClient := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: stopProbeRedirect}
 
-	fullURL := baseURL + path
-	req, _ := http.NewRequest("GET", fullURL, nil)
-	setAuthHeaders(req, workDir)
+	req, err := newProbeRequest(baseURL, path, workDir)
+	if err != nil {
+		statusLine("    HTTP GET", msgf("FAIL: %v ✗", "失败: %v ✗", err))
+		return
+	}
 
 	start = time.Now()
 	resp, err := httpClient.Do(req)
@@ -196,13 +229,27 @@ func buildProxyFunc(httpProxy, httpsProxy, noProxy string) func(*http.Request) (
 	}
 }
 
-func setAuthHeaders(req *http.Request, workDir string) {
+// 探测只检查目标本身，避免把 Agent 身份头转发到重定向地址。
+func stopProbeRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func newProbeRequest(baseURL, path, workDir string) (*http.Request, error) {
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseURL, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	// 只有主网关的状态接口需要 Agent 凭证，文件网关仅探测连通性。
+	if path != agentStatusPath {
+		return req, nil
+	}
 	projectId, _ := readProperty(workDir, "devops.project.id")
 	agentId, _ := readProperty(workDir, "devops.agent.id")
 	secretKey, _ := readProperty(workDir, "devops.agent.secret.key")
 	req.Header.Set("X-DEVOPS-PROJECT-ID", projectId)
 	req.Header.Set("X-DEVOPS-AGENT-ID", agentId)
 	req.Header.Set("X-DEVOPS-AGENT-SECRET-KEY", secretKey)
+	return req, nil
 }
 
 func detectProxyUsed(target *url.URL, proxyFunc func(*http.Request) (*url.URL, error)) string {

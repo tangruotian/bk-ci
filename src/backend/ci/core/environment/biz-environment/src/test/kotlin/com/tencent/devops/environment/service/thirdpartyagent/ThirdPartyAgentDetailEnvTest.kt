@@ -10,7 +10,9 @@ import com.tencent.devops.environment.dao.thirdpartyagent.ThirdPartyAgentDao
 import com.tencent.devops.environment.model.AgentHostInfo
 import com.tencent.devops.environment.permission.EnvironmentPermissionService
 import com.tencent.devops.environment.pojo.enums.NodeType
+import com.tencent.devops.environment.pojo.thirdpartyagent.UpdateAgentRequest
 import com.tencent.devops.environment.pojo.thirdpartyagent.create.AgentPropsSource
+import com.tencent.devops.environment.service.thirdpartyagent.v2.AgentV2Hooks
 import com.tencent.devops.environment.utils.ThirdPartyAgentHeartbeatUtils
 import com.tencent.devops.model.environment.tables.records.TEnvironmentThirdpartyAgentRecord
 import com.tencent.devops.model.environment.tables.records.TNodeRecord
@@ -19,6 +21,7 @@ import io.mockk.Called
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import io.mockk.verifySequence
 import org.jooq.DSLContext
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
@@ -35,6 +38,7 @@ class ThirdPartyAgentDetailEnvTest {
     private val permissions: EnvironmentPermissionService = mockk()
     private val metrics: AgentMetricService = mockk()
     private val heartbeat: ThirdPartyAgentHeartbeatUtils = mockk()
+    private val hooks: AgentV2Hooks = mockk(relaxUnitFun = true)
     private val service = ThirdPartyAgentMgrService(
         dslContext = context,
         thirdPartyAgentDao = agents,
@@ -57,7 +61,8 @@ class ThirdPartyAgentDetailEnvTest {
         agentShareProjectDao = mockk(),
         thirdPartyAgentActionDao = mockk(),
         thirdPartAgentService = mockk(),
-        envService = mockk()
+        envService = mockk(),
+        agentV2Hooks = hooks
     )
     private val nodeHashId = HashUtil.encodeLongId(100L)
     private val agent = TEnvironmentThirdpartyAgentRecord().apply {
@@ -86,6 +91,32 @@ class ThirdPartyAgentDetailEnvTest {
         every { permissions.checkNodePermission(any(), any(), any<Long>(), any(), any()) } returns true
         every { heartbeat.getNewHeartbeat("project", 200L) } returns null
         every { metrics.queryHostInfo("project", HashUtil.encodeLongId(200L)) } returns AgentHostInfo("1", "1", "1")
+    }
+
+    @Test
+    fun `网关更新合并单个和批量 ID 后只推送一次最新配置`() {
+        val first = HashUtil.encodeLongId(agent.id)
+        val second = HashUtil.encodeLongId(201L)
+        val ids = listOf(200L, 201L)
+        val updated = listOf(agent, TEnvironmentThirdpartyAgentRecord().apply { id = 201L })
+        every { agents.updateAgentsGateway(context, ids, "gateway", "files") } returns Unit
+        every { agents.listByIds(context, ids) } returns updated
+
+        service.updateAgentGateway(UpdateAgentRequest(first, "gateway", "files", listOf(first, second, second)))
+
+        verifySequence {
+            agents.updateAgentsGateway(context, ids, "gateway", "files")
+            agents.listByIds(context, ids)
+            hooks.pushConfigUpdate(updated)
+        }
+    }
+
+    @Test
+    fun `无目标的网关更新不写库也不推送`() {
+        service.updateAgentGateway(UpdateAgentRequest(null, "gateway", "files", emptyList()))
+
+        verify { agents wasNot Called }
+        verify { hooks wasNot Called }
     }
 
     @Test

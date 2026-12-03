@@ -96,12 +96,18 @@ func parseContainerMountArgs(buildInfo *api.ThirdPartyBuildInfo) ([]string, erro
 	}
 
 	args = append(args,
-		"--mount", fmt.Sprintf("type=bind,source=%s,target=%s,readonly", config.BuildAgentJarPath(), "/data/worker-agent.jar"),
+		"--mount", fmt.Sprintf(
+			"type=bind,source=%s,target=%s,readonly",
+			config.BuildAgentJarPath(), "/data/worker-agent.jar",
+		),
 		"--mount", fmt.Sprintf("type=bind,source=%s,target=%s,readonly", config.GetDockerInitFilePath(), entryPointCmd),
 	)
 
 	workDir := systemutil.GetWorkDir()
-	dataDir := fmt.Sprintf("%s/%s/data/%s/%s", workDir, job_docker.LocalDockerWorkSpaceDirName, buildInfo.PipelineId, buildInfo.VmSeqId)
+	dataDir := fmt.Sprintf(
+		"%s/%s/data/%s/%s",
+		workDir, job_docker.LocalDockerWorkSpaceDirName, buildInfo.PipelineId, buildInfo.VmSeqId,
+	)
 	if buildInfo.Workspace != "" {
 		dataDir = buildInfo.Workspace
 	}
@@ -111,7 +117,10 @@ func parseContainerMountArgs(buildInfo *api.ThirdPartyBuildInfo) ([]string, erro
 		}
 		args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s", dataDir, constant.DockerDataDir))
 	}
-	logsDir := fmt.Sprintf("%s/%s/logs/%s/%s", workDir, job_docker.LocalDockerWorkSpaceDirName, buildInfo.BuildId, buildInfo.VmSeqId)
+	logsDir := fmt.Sprintf(
+		"%s/%s/logs/%s/%s",
+		workDir, job_docker.LocalDockerWorkSpaceDirName, buildInfo.BuildId, buildInfo.VmSeqId,
+	)
 	if err := systemutil.MkDir(logsDir); err != nil {
 		return nil, err
 	}
@@ -137,6 +146,8 @@ func parseContainerEnv(dockerBuildInfo *api.ThirdPartyDockerBuildInfo) []string 
 			vars = append(vars, fmt.Sprintf("%s=%s", k, v))
 		}
 	}
+	// 最后追加，确保容器收到的是 agent IP 而不是同名下发变量。
+	vars = append(vars, "BK_CI_AGENT_IP="+config.GAgentEnv.GetAgentIp())
 	return vars
 }
 

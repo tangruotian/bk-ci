@@ -83,6 +83,7 @@ import com.tencent.devops.environment.model.AgentProps
 import com.tencent.devops.environment.permission.EnvironmentPermissionService
 import com.tencent.devops.environment.pojo.EnvVar
 import com.tencent.devops.environment.pojo.NodeBaseInfo
+import com.tencent.devops.environment.pojo.enums.AgentTransportMode
 import com.tencent.devops.environment.pojo.enums.AgentType
 import com.tencent.devops.environment.pojo.enums.NodeStatus
 import com.tencent.devops.environment.pojo.enums.NodeType
@@ -105,6 +106,7 @@ import com.tencent.devops.environment.service.NodeWebsocketService
 import com.tencent.devops.environment.service.slave.SlaveGatewayService
 import com.tencent.devops.environment.service.thirdpartyagent.AgentMetricService.Companion.AGENT_TELEGRAF_HEARTBEAT
 import com.tencent.devops.environment.service.thirdpartyagent.upgrade.AgentPropsScope
+import com.tencent.devops.environment.service.thirdpartyagent.v2.AgentV2Hooks
 import com.tencent.devops.environment.utils.FileMD5CacheUtils.getAgentJarFile
 import com.tencent.devops.environment.utils.FileMD5CacheUtils.getFileMD5
 import com.tencent.devops.environment.utils.NodeStringIdUtils
@@ -119,6 +121,7 @@ import org.jooq.DSLContext
 import org.jooq.impl.DSL
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
 import java.util.Date
@@ -147,7 +150,9 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
     private val agentShareProjectDao: AgentShareProjectDao,
     private val thirdPartyAgentActionDao: ThirdPartyAgentActionDao,
     private val thirdPartAgentService: ThirdPartAgentService,
-    private val envService: EnvService
+    private val envService: EnvService,
+    @Lazy
+    private val agentV2Hooks: AgentV2Hooks
 ) {
 
     fun getAgentDetailById(
@@ -432,6 +437,7 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
             agentIds = setOf(agentRecord.id),
             envStr = objectMapper.writeValueAsString(envs)
         )
+        agentV2Hooks.pushConfigUpdateByAgentIds(projectId, setOf(agentRecord.id))
     }
 
     fun getAgentEnv(
@@ -505,6 +511,9 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
             agentRecord.parallelTaskCount = parallelTaskCount ?: agentRecord.parallelTaskCount
             agentRecord.dockerParallelTaskCount = dockerParallelTaskCount ?: agentRecord.dockerParallelTaskCount
             thirdPartyAgentDao.saveAgent(context, agentRecord)
+        }
+        thirdPartyAgentDao.getAgentByNodeId(dslContext, nodeId, projectId)?.let {
+            agentV2Hooks.pushConfigUpdate(listOf(it))
         }
     }
 
@@ -850,7 +859,10 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
                 createTime = agentRecord.createdTime.timestamp(),
                 parallelTaskCount = agentRecord.parallelTaskCount,
                 dockerParallelTaskCount = agentRecord.dockerParallelTaskCount,
-                masterVersion = agentRecord.masterVersion
+                masterVersion = agentRecord.masterVersion,
+                agentType = AgentType.fromValue(agentRecord.agentType),
+                ownerProjectId = agentRecord.projectId,
+                transportMode = AgentTransportMode.fromValue(agentRecord.transportMode)
             )
         )
     }
@@ -929,7 +941,9 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
                 parallelTaskCount = agentRecord.parallelTaskCount,
                 dockerParallelTaskCount = agentRecord.dockerParallelTaskCount,
                 masterVersion = agentRecord.masterVersion,
-                agentType = AgentType.fromValue(agentRecord.agentType)
+                agentType = AgentType.fromValue(agentRecord.agentType),
+                ownerProjectId = agentRecord.projectId,
+                transportMode = AgentTransportMode.fromValue(agentRecord.transportMode)
             )
         )
     }
@@ -1169,7 +1183,10 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
                     createTime = it.createdTime.timestamp(),
                     parallelTaskCount = it.parallelTaskCount,
                     dockerParallelTaskCount = it.dockerParallelTaskCount,
-                    masterVersion = it.masterVersion
+                    masterVersion = it.masterVersion,
+                    agentType = AgentType.fromValue(it.agentType),
+                    ownerProjectId = it.projectId,
+                    transportMode = AgentTransportMode.fromValue(it.transportMode)
                 ),
                 enableNode = nodeIdMap[it.nodeId] ?: true,
                 nodeDisplayName = nodeDisplayNameMap?.get(it.nodeId)
@@ -1224,6 +1241,7 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
     ) {
         logger.info("Delete the node($nodeHashIds) of project($projectId) by user($userId)")
         val nodeIds = nodeHashIds.map { HashUtil.decodeIdToLong(it) }.toSet()
+        var deletedRecords: List<TEnvironmentThirdpartyAgentRecord> = emptyList()
         dslContext.transaction { configuration ->
             val context = DSL.using(configuration)
             val records = thirdPartyAgentDao.getAgentsByNodeIds(context, nodeIds, projectId)
@@ -1231,6 +1249,7 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
                 logger.warn("The node($nodeIds) is not exist")
                 throw NotFoundException("The node is not exist")
             }
+            deletedRecords = records.toList()
             ActionAuditContext.current()
                 .setInstanceId(nodeIds.joinToString(","))
                 .setInstanceName(nodeIds.joinToString(","))
@@ -1251,6 +1270,7 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
                 }
             }
         }
+        agentV2Hooks.onAgentsDeleted(deletedRecords)
     }
 
     fun getAgentStatusWithInfo(
@@ -1316,6 +1336,7 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
         agentRecord.detectOs = startInfo.detectOS
         agentRecord.version = startInfo.version ?: ""
         agentRecord.masterVersion = startInfo.masterVersion ?: ""
+        agentV2Hooks.onV1AgentStartup(agentRecord)
         thirdPartyAgentDao.saveAgent(dslContext, agentRecord)
 
         if (agentRecord.nodeId == null) {
@@ -1347,7 +1368,8 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
         }
         if (nodeChanged) {
             nodeDao.saveNode(dslContext, nodeRecord)
-            webSocketDispatcher.dispatch(websocketService.buildDetailMessage(projectId, nodeRecord.lastModifyUser))
+            val userId = nodeRecord.lastModifyUser ?: nodeRecord.createdUser
+            webSocketDispatcher.dispatch(websocketService.buildDetailMessage(projectId, userId))
         }
 
         return status
@@ -1438,6 +1460,8 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
                 agentChanged = true
             }
 
+            val versionChanged = newHeartbeatInfo.masterVersion != agentRecord.masterVersion ||
+                newHeartbeatInfo.slaveVersion != agentRecord.version
             if (newHeartbeatInfo.masterVersion != agentRecord.masterVersion) {
                 agentRecord.masterVersion = newHeartbeatInfo.masterVersion
                 agentChanged = true
@@ -1448,6 +1472,7 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
                 agentRecord.version = newHeartbeatInfo.slaveVersion.coerceAtMaxLength(MAX_VERSION_LENGTH)
                 agentChanged = true
             }
+            if (versionChanged) agentV2Hooks.onV1VersionReported(agentRecord)
             if (newHeartbeatInfo.agentIp != agentRecord.ip) {
                 agentRecord.ip = newHeartbeatInfo.agentIp
                 agentChanged = true
@@ -1535,7 +1560,8 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
                 props = oldProps?.userProps ?: mapOf(),
                 dockerParallelTaskCount = agentRecord.dockerParallelTaskCount ?: 0,
                 language = commonConfig.devopsDefaultLocaleLanguage,
-                createMod = nodeRecord.nodeType == NodeType.CREATE.name
+                createMod = nodeRecord.nodeType == NodeType.CREATE.name,
+                collectorManifestUrl = slaveGatewayService.getCollectorManifestUrl(agentRecord.gateway)
             )
         }
         thirdPartyAgentHeartbeatUtils.saveNewHeartbeat(agentRecord.projectId, agentId, newHeartbeatInfo)
@@ -1583,24 +1609,16 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
     }
 
     fun updateAgentGateway(updateAgentRequest: UpdateAgentRequest) {
-        if (!updateAgentRequest.agentId.isNullOrBlank()) {
-            with(updateAgentRequest) {
-                thirdPartyAgentDao.updateGateway(
-                    dslContext = dslContext,
-                    agentId = HashUtil.decodeIdToLong(agentId!!),
-                    gateway = gateway,
-                    fileGateway = fileGateway
-                )
-            }
-        }
-        if (!updateAgentRequest.agentIdList.isNullOrEmpty()) {
-            with(updateAgentRequest) {
-                thirdPartyAgentDao.updateAgentsGateway(
-                    dslContext = dslContext,
-                    agentIdList = agentIdList!!.map { HashUtil.decodeIdToLong(it) },
-                    gateway = gateway,
-                    fileGateway = fileGateway
-                )
+        with(updateAgentRequest) {
+            // 兼容单个和批量 ID 同时传入，避免同一台构建机重复收到配置推送。
+            val ids = (listOfNotNull(agentId) + agentIdList.orEmpty())
+                .filter { it.isNotBlank() }
+                .map { HashUtil.decodeIdToLong(it) }
+                .distinct()
+            if (ids.isEmpty()) return
+            thirdPartyAgentDao.updateAgentsGateway(dslContext, ids, gateway, fileGateway)
+            ids.chunked(GATEWAY_PUSH_BATCH_SIZE).forEach { batch ->
+                agentV2Hooks.pushConfigUpdate(thirdPartyAgentDao.listByIds(dslContext, batch))
             }
         }
     }
@@ -1626,5 +1644,6 @@ class ThirdPartyAgentMgrService @Autowired(required = false) constructor(
         private val logger = LoggerFactory.getLogger(ThirdPartyAgentMgrService::class.java)
         private const val MAX_PARALLEL_TASK_COUNT = "10"
         private const val MAX_VERSION_LENGTH = 128
+        private const val GATEWAY_PUSH_BATCH_SIZE = 100
     }
 }

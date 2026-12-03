@@ -17,17 +17,21 @@ import com.tencent.devops.dispatch.pojo.enums.PipelineTaskStatus
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyBuildDockerInfo
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyDockerDebugDoneInfo
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyDockerDebugInfo
+import com.tencent.devops.dispatch.service.v2.AgentV2DispatchHooks
+import com.tencent.devops.dispatch.service.v2.NoopAgentV2DispatchHooks
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentDockerDebugDoLock
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentDockerDebugLock
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentUtils
 import com.tencent.devops.environment.api.ServiceNodeResource
 import com.tencent.devops.environment.api.thirdpartyagent.ServiceThirdPartyAgentResource
 import com.tencent.devops.model.dispatch.tables.records.TDispatchThirdpartyAgentBuildRecord
+import com.tencent.devops.model.dispatch.tables.records.TDispatchThirdpartyAgentDockerDebugRecord
+import jakarta.ws.rs.NotFoundException
 import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
-import jakarta.ws.rs.NotFoundException
 
 @Service
 @Suppress("ComplexMethod", "NestedBlockDepth")
@@ -38,6 +42,10 @@ class ThirdPartyAgentDockerService @Autowired constructor(
     private val thirdPartyAgentDockerDebugDao: ThirdPartyAgentDockerDebugDao,
     private val thirdPartyAgentBuildDao: ThirdPartyAgentBuildDao
 ) {
+    @Autowired(required = false)
+    @Lazy
+    internal var agentV2DispatchHooks: AgentV2DispatchHooks = NoopAgentV2DispatchHooks()
+
     fun startDockerDebug(
         projectId: String,
         agentId: String,
@@ -96,59 +104,9 @@ class ThirdPartyAgentDockerService @Autowired constructor(
                     status = PipelineTaskStatus.RUNNING,
                     errMsg = null
                 )
-
-                // 第三方构建机docker启动获取镜像凭据
-                val dockerInfo = if (debug.dockerInfo == null) {
-                    logger.warn("There is no docker info debug by agent($agentId) project($projectId)")
-                    return AgentResult(AgentStatus.IMPORT_OK, null)
-                } else {
-                    JsonUtil.getObjectMapper().readValue(
-                        debug.dockerInfo.data(),
-                        object : TypeReference<ThirdPartyAgentDockerInfoDispatch>() {}
-                    )
-                }
-                var errMsg: String? = null
-                val buildDockerInfo: ThirdPartyBuildDockerInfo?
-
-                // 只有凭据ID的参与计算
-                if ((
-                    dockerInfo.credential?.user.isNullOrBlank() &&
-                        dockerInfo.credential?.password.isNullOrBlank()
-                    ) &&
-                    !(dockerInfo.credential?.credentialId.isNullOrBlank())
-                ) {
-                    val (userName, password) = try {
-                        ThirdPartyAgentUtils.getTicket(
-                            client = client,
-                            projectId = projectId,
-                            credInfo = dockerInfo.credential!!
-                        )
-                    } catch (e: Exception) {
-                        logger.error("$projectId agent docker debug get ticket ${dockerInfo.credential} error", e)
-                        errMsg = e.message
-                        Pair(null, null)
-                    }
-                    dockerInfo.credential?.user = userName
-                    dockerInfo.credential?.password = password
-                }
-                buildDockerInfo = ThirdPartyBuildDockerInfo(dockerInfo)
-                buildDockerInfo.credential?.errMsg = errMsg
-
-                return AgentResult(
-                    AgentStatus.IMPORT_OK,
-                    ThirdPartyDockerDebugInfo(
-                        projectId = debug.projectId,
-                        buildId = debug.buildId,
-                        vmSeqId = debug.vmSeqId,
-                        workspace = debug.workspace,
-                        pipelineId = debug.pipelineId,
-                        debugUserId = debug.userId,
-                        debugId = debug.id,
-                        image = buildDockerInfo.image,
-                        credential = buildDockerInfo.credential,
-                        options = buildDockerInfo.options
-                    )
-                )
+                val payload = prepareDockerDebugPayload(projectId, agentId, debug)
+                    ?: return AgentResult(AgentStatus.IMPORT_OK, null)
+                return AgentResult(AgentStatus.IMPORT_OK, payload)
             } finally {
                 redisLock.unlock()
             }
@@ -156,6 +114,56 @@ class ThirdPartyAgentDockerService @Autowired constructor(
             logger.warn("Fail to start debug for agent($agentId)", ignored)
             throw ignored
         }
+    }
+
+    internal fun prepareDockerDebugPayload(
+        projectId: String,
+        agentId: String,
+        debug: TDispatchThirdpartyAgentDockerDebugRecord
+    ): ThirdPartyDockerDebugInfo? {
+        val dockerInfo = if (debug.dockerInfo == null) {
+            logger.warn("There is no docker info debug by agent($agentId) project($projectId)")
+            return null
+        } else {
+            JsonUtil.getObjectMapper().readValue(
+                debug.dockerInfo.data(),
+                object : TypeReference<ThirdPartyAgentDockerInfoDispatch>() {}
+            )
+        }
+        var errMsg: String? = null
+        if (dockerInfo.credential?.user.isNullOrBlank() &&
+            dockerInfo.credential?.password.isNullOrBlank() &&
+            !dockerInfo.credential?.credentialId.isNullOrBlank()
+        ) {
+            val (userName, password) = try {
+                ThirdPartyAgentUtils.getTicket(
+                    client = client,
+                    projectId = projectId,
+                    credInfo = dockerInfo.credential!!
+                )
+            } catch (e: Exception) {
+                logger.error("$projectId agent docker debug get ticket ${dockerInfo.credential} error", e)
+                errMsg = e.message
+                Pair(null, null)
+            }
+            dockerInfo.credential?.user = userName
+            dockerInfo.credential?.password = password
+        }
+        val buildDockerInfo = ThirdPartyBuildDockerInfo(dockerInfo)
+        buildDockerInfo.credential?.errMsg = errMsg
+
+        return ThirdPartyDockerDebugInfo(
+            projectId = debug.projectId,
+            buildId = debug.buildId,
+            vmSeqId = debug.vmSeqId,
+            workspace = debug.workspace,
+            pipelineId = debug.pipelineId,
+            debugUserId = debug.userId,
+            debugId = debug.id,
+            image = buildDockerInfo.image,
+            credential = buildDockerInfo.credential,
+            options = buildDockerInfo.options
+        )
     }
 
     fun startDockerDebugDone(
@@ -275,6 +283,13 @@ class ThirdPartyAgentDockerService @Autowired constructor(
         } finally {
             redisLock.unlock()
         }
+
+        // V2 构建机通过长连接直接下发并同步返回容器调试终端地址，无需轮询等待
+        agentV2DispatchHooks.tryDirectDockerDebug(projectId, his.agentId, id) {
+            thirdPartyAgentDockerDebugDao.getDebugById(dslContext, id)?.let {
+                prepareDockerDebugPayload(projectId, his.agentId, it)
+            }
+        }?.let { return it }
 
         // 轮训等待调试任务完成，倒计时 5 分钟如果任务还没结束就返回失败，防止阻塞后台线程
         return loopWait(id)

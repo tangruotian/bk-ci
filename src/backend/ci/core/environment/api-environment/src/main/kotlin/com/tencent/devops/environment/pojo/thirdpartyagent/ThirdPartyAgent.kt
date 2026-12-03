@@ -28,6 +28,7 @@
 package com.tencent.devops.environment.pojo.thirdpartyagent
 
 import com.tencent.devops.common.api.enums.AgentStatus
+import com.tencent.devops.environment.pojo.enums.AgentTransportMode
 import com.tencent.devops.environment.pojo.enums.AgentType
 import io.swagger.v3.oas.annotations.media.Schema
 
@@ -60,5 +61,9 @@ data class ThirdPartyAgent(
     @get:Schema(title = "agent版本")
     val masterVersion: String?,
     @get:Schema(title = "agent类型")
-    val agentType: AgentType? = null
+    val agentType: AgentType? = null,
+    @get:Schema(title = "传输模式(HTTP_V1/WS_V2)")
+    val transportMode: AgentTransportMode = AgentTransportMode.HTTP_V1,
+    @get:Schema(title = "构建机所属项目，共享时与调用项目不同")
+    val ownerProjectId: String? = null
 )

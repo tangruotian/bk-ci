@@ -162,6 +162,15 @@ class ThirdPartyAgentBuildDaoTest {
 
     @Test
     fun claimOnlyUpdatesBuildsStillQueuedForTheAgent() {
+        assertConditionalUpdate(PipelineTaskStatus.QUEUE) { dao.claimQueueBuild(it, 7L, "agent") }
+    }
+
+    @Test
+    fun rollbackOnlyUpdatesBuildsStillRunningForTheAgent() {
+        assertConditionalUpdate(PipelineTaskStatus.RUNNING) { dao.rollbackQueueBuild(it, 7L, "agent") }
+    }
+
+    private fun assertConditionalUpdate(expected: PipelineTaskStatus, update: (DSLContext) -> Boolean) {
         val sqlList = mutableListOf<String>()
         val bindingsList = mutableListOf<List<Any?>>()
         val dslContext = DSL.using(
@@ -173,7 +182,7 @@ class ThirdPartyAgentBuildDaoTest {
             SQLDialect.MYSQL
         )
 
-        assertFalse(dao.claimQueueBuild(dslContext, 7L, "agent"))
+        assertFalse(update(dslContext))
         val sql = sqlList.single()
         // SET 子句也会出现 STATUS，只检查 WHERE 之后的条件
         val where = sql.split(Regex("\\swhere\\s", RegexOption.IGNORE_CASE)).last()
@@ -182,7 +191,7 @@ class ThirdPartyAgentBuildDaoTest {
         }
         val bindings = bindingsList.single()
         assertTrue(7L in bindings && "agent" in bindings, sql)
-        assertTrue(PipelineTaskStatus.QUEUE.status in bindings, sql)
+        assertEquals(expected.status, bindings.last(), sql)
     }
 
     @Test

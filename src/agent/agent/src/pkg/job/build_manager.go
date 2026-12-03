@@ -92,15 +92,20 @@ func (b *buildManager) GetInstancesWithPid() map[int]*api.ThirdPartyBuildInfo {
 }
 
 func (b *buildManager) AddBuild(processId int, buildInfo *api.ThirdPartyBuildInfo) {
+	if err := recordWorker(buildInfo, processId, ""); err != nil {
+		// 此时进程已启动，仍须等待它退出并上报结果。
+		logs.WithError(err).Warn("record build process identity")
+	}
 	bytes, _ := json.Marshal(buildInfo)
 	logs.Info("add build: processId: ", processId, ", buildInfo: ", string(bytes))
 	b.instances.Store(processId, buildInfo)
 	// 启动构建了就删除preInstance
-	b.DeletePreInstance(buildInfo.BuildId)
+	b.DeletePreInstance(BuildKey(buildInfo))
 }
 
 func (b *buildManager) DeleteBuild(processId int) {
 	b.instances.Delete(processId)
+	notifyBuildCountChanged()
 }
 
 func (b *buildManager) GetPreInstancesCount() int {

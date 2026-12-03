@@ -1,8 +1,36 @@
+/*
+ * Tencent is pleased to support the open source community by making BK-CI 蓝鲸持续集成平台 available.
+ *
+ * Copyright (C) 2019 Tencent.  All rights reserved.
+ *
+ * BK-CI 蓝鲸持续集成平台 is licensed under the MIT license.
+ *
+ * A copy of the MIT License is included in this file.
+ *
+ *
+ * Terms of the MIT License:
+ * ---------------------------------------------------
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+ * documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+ * LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
 package agentcli
 
 import (
 	"crypto/tls"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -10,6 +38,40 @@ import (
 	"testing"
 	"time"
 )
+
+func TestHealthProbeOnlyAuthenticatesGatewayStatus(t *testing.T) {
+	dir := t.TempDir()
+	files := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			t.Error("不应该跟随状态接口的重定向")
+		}
+		for _, header := range []string{"X-DEVOPS-PROJECT-ID", "X-DEVOPS-AGENT-ID", "X-DEVOPS-AGENT-SECRET-KEY"} {
+			if r.Header.Get(header) != "" {
+				t.Errorf("文件网关收到身份头 %s", header)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer files.Close()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != agentStatusPath || r.Header.Get("X-DEVOPS-PROJECT-ID") != "project" ||
+			r.Header.Get("X-DEVOPS-AGENT-ID") != "agent" || r.Header.Get("X-DEVOPS-AGENT-SECRET-KEY") != "fixture" {
+			t.Error("状态探测未携带正确的 Agent 身份")
+		}
+		http.Redirect(w, r, files.URL+"/redirected", http.StatusFound)
+	}))
+	defer gateway.Close()
+	props := "devops.project.id=project\ndevops.agent.id=agent\ndevops.agent.secret.key=fixture\n" +
+		"landun.gateway=" + gateway.URL + "\nlandun.fileGateway=" + files.URL + "\n"
+	if err := os.WriteFile(filepath.Join(dir, ".agent.properties"), []byte(props), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report := CollectHostHealthReport(dir, true)
+	if len(report.Endpoints) != 2 || report.Endpoints[0].HTTPStatus != http.StatusFound ||
+		report.Endpoints[1].HTTPStatus != http.StatusOK {
+		t.Fatalf("探测结果不符合预期 %+v", report.Endpoints)
+	}
+}
 
 func TestNormalizeGateway(t *testing.T) {
 	tests := []struct {

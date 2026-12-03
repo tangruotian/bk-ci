@@ -1,3 +1,30 @@
+/*
+ * Tencent is pleased to support the open source community by making BK-CI 蓝鲸持续集成平台 available.
+ *
+ * Copyright (C) 2019 Tencent.  All rights reserved.
+ *
+ * BK-CI 蓝鲸持续集成平台 is licensed under the MIT license.
+ *
+ * A copy of the MIT License is included in this file.
+ *
+ *
+ * Terms of the MIT License:
+ * ---------------------------------------------------
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+ * documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+ * LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
 package exitcode
 
 import (
@@ -30,6 +57,17 @@ const (
 )
 
 var exitError atomic.Pointer[ExitErrorType]
+var exitErrorHook atomic.Value // func(ExitErrorEnum, string)
+
+// SetExitErrorHook 注册基础设施退出错误监听回调，供 V2 FlightRecorder 与本地发件箱捕获异常现场。
+func SetExitErrorHook(fn func(ExitErrorEnum, string)) {
+	if fn != nil {
+		exitErrorHook.Store(fn)
+	}
+}
+
+// PeekExitError 返回最近的不可变错误快照，诊断读取不清空错误，也不重新上报。
+func PeekExitError() *ExitErrorType { return exitError.Load() }
 
 func AddExitError(enum ExitErrorEnum, msg string) {
 	logs.Errorf("AddExitError|%s|%s", enum, msg)
@@ -37,6 +75,11 @@ func AddExitError(enum ExitErrorEnum, msg string) {
 		ErrorEnum: enum,
 		Message:   msg,
 	})
+	if v := exitErrorHook.Load(); v != nil {
+		if fn, ok := v.(func(ExitErrorEnum, string)); ok && fn != nil {
+			fn(enum, msg)
+		}
+	}
 }
 
 func GetAndResetExitError() *ExitErrorType {
@@ -151,13 +194,16 @@ func CheckTimeoutError(timeoutErr error, exitTimeoutTime int32) {
 	if timeoutErr == nil {
 		if timeoutSignFlag.Load() > 0 {
 			timeoutSignFlag.Add(-1)
-			logs.Warn("signtimeout err nil add -1")
+			logs.Debug("signtimeout err nil add -1")
 		}
 		return
 	}
 
 	timeoutSignFlag.Add(1)
-	logs.Warn(fmt.Sprintf("signtimeout err %s add 1", timeoutErr.Error()))
+	// 请求调用方负责报告故障，计数增减属于诊断细节，仅输出 DEBUG，
+	// 避免启用超时退出配置后每次超时仍产生一条重复 WARN。
+	// 达到阈值后的 ERROR、退出原因记录及计数逻辑保持不变。
+	logs.Debugf("signtimeout err %s add 1", timeoutErr.Error())
 	if timeoutSignFlag.Load() >= exitTimeoutTime {
 		msg := fmt.Sprintf("signtimeout err %s time %d, will exit", timeoutErr.Error(), exitTimeoutTime)
 		logs.Error(msg)

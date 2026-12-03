@@ -30,6 +30,7 @@ package com.tencent.devops.dispatch.service
 import com.fasterxml.jackson.core.type.TypeReference
 import com.tencent.devops.auth.api.service.ServiceResourceMemberResource
 import com.tencent.devops.common.api.enums.AgentStatus
+import com.tencent.devops.environment.pojo.enums.AgentTransportMode
 import com.tencent.devops.common.api.exception.OperationException
 import com.tencent.devops.common.api.exception.RemoteServiceException
 import com.tencent.devops.common.api.pojo.AgentResult
@@ -65,6 +66,8 @@ import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyAskResp
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyBuildDockerInfo
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyBuildInfo
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyBuildWithStatus
+import com.tencent.devops.dispatch.service.v2.AgentV2DispatchHooks
+import com.tencent.devops.dispatch.service.v2.NoopAgentV2DispatchHooks
 import com.tencent.devops.dispatch.utils.TPACommonUtil
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentUtils
 import com.tencent.devops.dispatch.utils.redis.ThirdPartyAgentBuildRedisUtils
@@ -78,18 +81,22 @@ import com.tencent.devops.model.dispatch.tables.records.TDispatchThirdpartyAgent
 import com.tencent.devops.notify.api.service.ServiceNotifyMessageTemplateResource
 import com.tencent.devops.notify.pojo.SendNotifyMessageTemplateRequest
 import com.tencent.devops.process.api.service.ServiceBuildResource
+import jakarta.annotation.PreDestroy
 import jakarta.ws.rs.NotFoundException
 import java.time.LocalDateTime
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
+import org.springframework.context.annotation.Lazy
 import org.springframework.dao.DeadlockLoserDataAccessException
 import org.springframework.stereotype.Service
 
@@ -108,6 +115,10 @@ class ThirdPartyAgentService @Autowired constructor(
 ) {
     @Value("\${thirdagent.workerErrorTemplate:#{null}}")
     val workerErrorRtxTemplate: String? = null
+
+    @Autowired(required = false)
+    @Lazy
+    internal var agentV2DispatchHooks: AgentV2DispatchHooks = NoopAgentV2DispatchHooks()
 
     fun queueBuild(
         agent: ThirdPartyAgent,
@@ -269,101 +280,138 @@ class ThirdPartyAgentService @Autowired constructor(
             }
 
             logger.info("Start the build(${build.buildId}) of agent($agentId) and seq(${build.vmSeqId})")
-
-            try {
-                client.get(ServiceThirdPartyAgentResource::class)
-                    .agentTaskStarted(
-                        build.projectId,
-                        build.pipelineId,
-                        build.buildId,
-                        build.vmSeqId,
-                        build.agentId
-                    )
-            } catch (e: RemoteServiceException) {
-                logger.warn(
-                    "notify agent task[$build.projectId|${build.buildId}|${build.vmSeqId}|$agentId]" +
-                            " claim failed, cause: ${e.message} agent project($projectId)"
-                )
-            }
-            pipelineEventDispatcher.dispatch(
-                // 第三方构建机启动
-                PipelineBuildStatusBroadCastEvent(
-                    source = "third-party-agent-start-$agentId", projectId = build.projectId,
-                    pipelineId = build.pipelineId, userId = "",
-                    buildId = build.buildId, taskId = null, actionType = ActionType.START,
-                    containerHashId = build.containerHashId, jobId = build.jobId, stageId = null,
-                    stepId = null, atomCode = null, executeCount = build.executeCount,
-                    buildStatus = BuildStatus.RUNNING.name,
-                    type = PipelineBuildStatusBroadCastEventType.BUILD_AGENT_START,
-                    labels = mapOf(
-                        PipelineBuildStatusBroadCastEvent.Labels::nodeType.name to
-                                "SELF_HOST",
-                        PipelineBuildStatusBroadCastEvent.Labels::agentId.name to
-                                build.agentId,
-                        PipelineBuildStatusBroadCastEvent.Labels::envHashId.name to
-                                (build.envId?.let { HashUtil.encodeLongId(it) } ?: ""),
-                        PipelineBuildStatusBroadCastEvent.Labels::nodeHashId.name to
-                                (build.nodeId?.let { HashUtil.encodeLongId(it) } ?: ""),
-                        PipelineBuildStatusBroadCastEvent.Labels::hostIp.name to
-                                build.agentIp
-                    )
-                )
-            )
-
-            // 第三方构建机docker启动获取镜像凭据
-            val dockerInfo = if (build.dockerInfo == null) {
-                null
-            } else {
-                JsonUtil.getObjectMapper().readValue(
-                    build.dockerInfo.data(),
-                    object : TypeReference<ThirdPartyAgentDockerInfoDispatch>() {}
-                )
-            }
-            var errMsg: String? = null
-            var buildDockerInfo: ThirdPartyBuildDockerInfo? = null
-            // 只有凭据ID的参与计算
-            if (dockerInfo != null) {
-                if ((
-                            dockerInfo.credential?.user.isNullOrBlank() &&
-                                    dockerInfo.credential?.password.isNullOrBlank()
-                            ) &&
-                    !(dockerInfo.credential?.credentialId.isNullOrBlank())
-                ) {
-                    val (userName, password) = try {
-                        ThirdPartyAgentUtils.getTicket(
-                            client = client,
-                            projectId = projectId,
-                            credInfo = dockerInfo.credential!!
-                        )
-                    } catch (e: Exception) {
-                        logger.error("$projectId agent docker build get ticket ${dockerInfo.credential} error", e)
-                        errMsg = e.message
-                        Pair(null, null)
-                    }
-                    dockerInfo.credential?.user = userName
-                    dockerInfo.credential?.password = password
-                }
-                buildDockerInfo = ThirdPartyBuildDockerInfo(dockerInfo)
-                buildDockerInfo.credential?.errMsg = errMsg
-            }
-
-            return AgentResult(
-                AgentStatus.IMPORT_OK,
-                ThirdPartyBuildInfo(
-                    projectId = build.projectId,
-                    buildId = build.buildId,
-                    vmSeqId = build.vmSeqId,
-                    workspace = build.workspace,
-                    pipelineId = build.pipelineId,
-                    dockerBuildInfo = buildDockerInfo,
-                    executeCount = build.executeCount,
-                    containerHashId = build.containerHashId
-                )
-            )
+            emitBuildClaimedSideEffects(build)
+            return AgentResult(AgentStatus.IMPORT_OK, prepareBuildPayload(projectId, build))
         } catch (ignored: Throwable) {
             logger.warn("Fail to start build for agent($agentId)", ignored)
             throw ignored
         }
+    }
+
+    /**
+     * V1 轮询认领与 V2 直接派发共用的认领成功副作用：通知 environment 记录启动并向引擎广播 BUILD_AGENT_START。
+     */
+    fun emitBuildClaimedSideEffects(build: TDispatchThirdpartyAgentBuildRecord) {
+        try {
+            client.get(ServiceThirdPartyAgentResource::class)
+                .agentTaskStarted(
+                    build.projectId,
+                    build.pipelineId,
+                    build.buildId,
+                    build.vmSeqId,
+                    build.agentId
+                )
+        } catch (e: RemoteServiceException) {
+            logger.warn(
+                "notify agent task[${build.projectId}|${build.buildId}|${build.vmSeqId}|${build.agentId}]" +
+                    " claim failed, cause: ${e.message}"
+            )
+        }
+        broadcastBuildStarted(
+            PipelineBuildStatusBroadCastEvent(
+                source = "third-party-agent-start-${build.agentId}",
+                projectId = build.projectId,
+                pipelineId = build.pipelineId,
+                userId = "",
+                buildId = build.buildId,
+                taskId = null,
+                actionType = ActionType.START,
+                containerHashId = build.containerHashId,
+                jobId = build.jobId,
+                stageId = null,
+                stepId = null,
+                atomCode = null,
+                executeCount = build.executeCount,
+                buildStatus = BuildStatus.RUNNING.name,
+                type = PipelineBuildStatusBroadCastEventType.BUILD_AGENT_START,
+                labels = mapOf(
+                    PipelineBuildStatusBroadCastEvent.Labels::nodeType.name to "SELF_HOST",
+                    PipelineBuildStatusBroadCastEvent.Labels::agentId.name to build.agentId,
+                    PipelineBuildStatusBroadCastEvent.Labels::envHashId.name to
+                        (build.envId?.let { HashUtil.encodeLongId(it) } ?: ""),
+                    PipelineBuildStatusBroadCastEvent.Labels::nodeHashId.name to
+                        (build.nodeId?.let { HashUtil.encodeLongId(it) } ?: ""),
+                    PipelineBuildStatusBroadCastEvent.Labels::hostIp.name to build.agentIp
+                )
+            )
+        )
+    }
+
+    // RabbitMQ 断连时 StreamBridge 重连可阻塞数十秒。隔离广播与 ask 线程，避免任务已认领却无法返回。
+    private val startEventExecutor = ThreadPoolExecutor(
+        4, 4, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue(256),
+        { task -> Thread(task, "agent-build-start-event").apply { isDaemon = true } }
+    )
+
+    @PreDestroy
+    fun shutdown() {
+        askExecutor.shutdown()
+        startEventExecutor.shutdown()
+    }
+
+    private fun broadcastBuildStarted(event: PipelineBuildStatusBroadCastEvent) {
+        try {
+            // 正常情况下维持先广播再返回的顺序。超时后让原发送继续，不重复投递或回退已认领的任务。
+            startEventExecutor.submit { pipelineEventDispatcher.dispatch(event) }
+                .get(START_EVENT_WAIT_SECONDS, TimeUnit.SECONDS)
+        } catch (e: TimeoutException) {
+            logger.warn("Build start broadcast still pending|buildId=${event.buildId}")
+        } catch (e: RejectedExecutionException) {
+            logger.error("Build start broadcast queue full or stopped|buildId=${event.buildId}", e)
+        } catch (e: ExecutionException) {
+            logger.warn("Build start broadcast failed|buildId=${event.buildId}", e.cause)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            logger.warn("Interrupted waiting for build start broadcast|buildId=${event.buildId}")
+        }
+    }
+
+    /**
+     * V1 轮询认领与 V2 直接派发共用的构建负载组装（含 Docker 镜像凭据解密）。
+     */
+    fun prepareBuildPayload(projectId: String, build: TDispatchThirdpartyAgentBuildRecord): ThirdPartyBuildInfo {
+        val dockerInfo = if (build.dockerInfo == null) {
+            null
+        } else {
+            JsonUtil.getObjectMapper().readValue(
+                build.dockerInfo.data(),
+                object : TypeReference<ThirdPartyAgentDockerInfoDispatch>() {}
+            )
+        }
+        var errMsg: String? = null
+        var buildDockerInfo: ThirdPartyBuildDockerInfo? = null
+        if (dockerInfo != null) {
+            if (dockerInfo.credential?.user.isNullOrBlank() &&
+                dockerInfo.credential?.password.isNullOrBlank() &&
+                !dockerInfo.credential?.credentialId.isNullOrBlank()
+            ) {
+                val (userName, password) = try {
+                    ThirdPartyAgentUtils.getTicket(
+                        client = client,
+                        projectId = projectId,
+                        credInfo = dockerInfo.credential!!
+                    )
+                } catch (e: Exception) {
+                    logger.error("$projectId agent docker build get ticket ${dockerInfo.credential} error", e)
+                    errMsg = e.message
+                    Pair(null, null)
+                }
+                dockerInfo.credential?.user = userName
+                dockerInfo.credential?.password = password
+            }
+            buildDockerInfo = ThirdPartyBuildDockerInfo(dockerInfo)
+            buildDockerInfo.credential?.errMsg = errMsg
+        }
+        return ThirdPartyBuildInfo(
+            projectId = build.projectId,
+            buildId = build.buildId,
+            vmSeqId = build.vmSeqId,
+            workspace = build.workspace,
+            pipelineId = build.pipelineId,
+            dockerBuildInfo = buildDockerInfo,
+            executeCount = build.executeCount,
+            containerHashId = build.containerHashId
+        )
     }
 
     fun checkIfCanUpgradeByVersion(
@@ -404,6 +452,10 @@ class ThirdPartyAgentService @Autowired constructor(
                 agentUpgradeResult
             } else {
                 thirdPartyAgentBuildRedisUtils.setThirdPartyAgentUpgrading(projectId, agentId)
+                val item = agentUpgradeResult.data!!
+                if (item.agent || item.worker) {
+                    agentV2DispatchHooks.onV1UpgradeDispatched(projectId, agentId, item.agent, item.worker)
+                }
                 agentUpgradeResult
             }
         } catch (t: Throwable) {
@@ -444,6 +496,10 @@ class ThirdPartyAgentService @Autowired constructor(
                 throw NotFoundException("Fail to get the agent")
             }
             thirdPartyAgentBuildRedisUtils.thirdPartyAgentUpgradingDone(projectId, agentId)
+            // V2 忙时在接受指令前已返回 BUSY。接受后的失败（包括 self-check）必须保留超时计数。
+            if (agentResult.data!!.transportMode == AgentTransportMode.HTTP_V1) {
+                agentV2DispatchHooks.onV1UpgradeFinished(projectId, agentId, success)
+            }
             return AgentResult(agentResult.agentStatus!!, true)
         } catch (ignored: Throwable) {
             logger.warn("Fail to finish upgrading", ignored)
@@ -643,6 +699,7 @@ class ThirdPartyAgentService @Autowired constructor(
                 )
             )
         }
+        agentV2DispatchHooks.onBuildSlotReleased(agentResult.data!!, record.dockerInfo != null)
     }
 
     fun workerBuildFinish(projectId: String, agentId: String, secretKey: String, buildInfo: ThirdPartyBuildWithStatus) {
@@ -682,6 +739,9 @@ class ThirdPartyAgentService @Autowired constructor(
                 },
                 timeInterval = null
             )
+            if (buildRecord.agentId == agentId) {
+                agentV2DispatchHooks.onBuildSlotReleased(agentResult.data!!, buildRecord.dockerInfo != null)
+            }
         }
 
         // #9910 环境构建时遇到启动错误时调度到一个新的Agent
@@ -1020,6 +1080,7 @@ class ThirdPartyAgentService @Autowired constructor(
 
         // 排队中/运行中的任务一次取出的上限，线上单个构建机的活跃任务最多几百条
         private const val ACTIVE_BUILDS_MAX = 1000
+        private const val START_EVENT_WAIT_SECONDS = 1L
 
         private const val QUEUE_RETRY_COUNT = 3
 

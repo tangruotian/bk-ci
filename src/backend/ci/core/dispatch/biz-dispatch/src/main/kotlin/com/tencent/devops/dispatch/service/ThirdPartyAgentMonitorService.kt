@@ -47,6 +47,8 @@ import com.tencent.devops.dispatch.dao.ThirdPartyAgentBuildDao
 import com.tencent.devops.dispatch.pojo.AgentStartMonitor
 import com.tencent.devops.dispatch.pojo.TPAMonitorEvent
 import com.tencent.devops.dispatch.pojo.enums.PipelineTaskStatus
+import com.tencent.devops.dispatch.service.v2.AgentV2DispatchHooks
+import com.tencent.devops.dispatch.service.v2.NoopAgentV2DispatchHooks
 import com.tencent.devops.environment.api.thirdpartyagent.ServiceThirdPartyAgentResource
 import com.tencent.devops.environment.pojo.enums.NodeType
 import com.tencent.devops.model.dispatch.tables.records.TDispatchThirdpartyAgentBuildRecord
@@ -57,6 +59,7 @@ import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.cloud.stream.function.StreamBridge
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
 
@@ -73,6 +76,10 @@ class ThirdPartyAgentMonitorService @Autowired constructor(
     private val buildLogPrinter: BuildLogPrinter,
     private val thirdPartyAgentBuildDao: ThirdPartyAgentBuildDao
 ) {
+    @Autowired(required = false)
+    @Lazy
+    internal var agentV2DispatchHooks: AgentV2DispatchHooks = NoopAgentV2DispatchHooks()
+
     fun monitorQueue(event: TPAMonitorEvent) {
         try {
             if (monitor(event)) {
@@ -272,16 +279,22 @@ class ThirdPartyAgentMonitorService @Autowired constructor(
             }
             // Agent发起领取超过x分钟没有启动，基本上存在问题需要重回队列以便被再次调度到
             if (outTime) {
-                thirdPartyAgentBuildDao.updateStatus(dslContext, record.id, PipelineTaskStatus.QUEUE, null)
-                val sb = StringBuilder()
-                sb.append(
-                    I18nUtil.getCodeLanMessage(
-                        messageCode = BK_TASK_FETCHING_TIMEOUT,
-                        language = I18nUtil.getDefaultLocaleLanguage(),
-                        params = arrayOf("$ROLLBACK_MIN")
+                if (thirdPartyAgentBuildDao.rollbackQueueBuild(dslContext, record.id, record.agentId)) {
+                    val sb = StringBuilder()
+                    sb.append(
+                        I18nUtil.getCodeLanMessage(
+                            messageCode = BK_TASK_FETCHING_TIMEOUT,
+                            language = I18nUtil.getDefaultLocaleLanguage(),
+                            params = arrayOf("$ROLLBACK_MIN")
+                        )
+                    ).append("(Over $ROLLBACK_MIN minutes, try roll back to queue.)")
+                    log(event, sb, VMUtils.genStartVMTaskId(event.vmSeqId))
+                    agentV2DispatchHooks.onQueueRolledBack(
+                        record.projectId,
+                        record.agentId,
+                        record.dockerInfo != null
                     )
-                ).append("(Over $ROLLBACK_MIN minutes, try roll back to queue.)")
-                log(event, sb, VMUtils.genStartVMTaskId(event.vmSeqId))
+                }
             }
         }
     }

@@ -45,7 +45,10 @@ import (
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/systemutil"
 )
 
-func RunPipeline(pipelineData map[string]interface{}) {
+// Available 由发行包构建标签确定，避免对空实现返回已受理。
+const Available = true
+
+func RunPipelineWithReporter(pipelineData map[string]interface{}, report StatusReporter) {
 	logs.Info("start run pipeline")
 
 	if pipelineData["type"] != COMMAND {
@@ -53,15 +56,19 @@ func RunPipeline(pipelineData map[string]interface{}) {
 		return
 	}
 
-	pipeline, lines, err := parsePipelineData(pipelineData)
+	pipeline, lines, err := parsePipelineData(pipelineData, report)
 	if err != nil {
 		logs.Error("run pipeline parsePipelineData error: ", err)
+		return
+	}
+	if pipeline == nil || len(lines) == 0 {
+		return
 	}
 
 	if systemutil.IsWindows() {
-		err = runCommandPipelineWindows(pipeline, lines)
+		err = runCommandPipelineWindows(pipeline, lines, report)
 	} else {
-		err = runCommandPipeline(pipeline, lines)
+		err = runCommandPipeline(pipeline, lines, report)
 	}
 
 	if err != nil {
@@ -71,30 +78,30 @@ func RunPipeline(pipelineData map[string]interface{}) {
 	}
 }
 
-func parsePipelineData(pipelineData interface{}) (*CommandPipeline, []string, error) {
+func parsePipelineData(pipelineData interface{}, report StatusReporter) (*CommandPipeline, []string, error) {
 	pipeline := new(CommandPipeline)
 	err := util.ParseJsonToData(pipelineData, pipeline)
 	if err != nil {
 		return nil, nil, errors.New("parse command pipeline failed")
 	}
 
-	_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusExecuting, "Executing"))
+	report(api.NewPipelineResponse(pipeline.SeqId, StatusExecuting, "Executing"))
 
 	if strings.TrimSpace(pipeline.Command) == "" {
-		_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, ""))
+		report(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, ""))
 		return nil, nil, nil
 	}
 
 	lines := strings.Split(pipeline.Command, "\n")
 	if len(lines) == 0 {
-		_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, ""))
+		report(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, ""))
 		return nil, nil, nil
 	}
 
 	return pipeline, lines, nil
 }
 
-func runCommandPipeline(pipeline *CommandPipeline, lines []string) (err error) {
+func runCommandPipeline(pipeline *CommandPipeline, lines []string, report StatusReporter) (err error) {
 	buffer := bytes.Buffer{}
 	if strings.HasPrefix(strings.TrimSpace(lines[0]), "#!") {
 		buffer.WriteString(lines[0] + "\n")
@@ -111,26 +118,29 @@ func runCommandPipeline(pipeline *CommandPipeline, lines []string) (err error) {
 		buffer.WriteString(lines[i] + "\n")
 	}
 	scriptContent := buffer.String()
-	logs.Info("scriptContent:", scriptContent)
+	logs.Infof("executing pipeline seqId=%s", pipeline.SeqId)
 
 	scriptFile := fmt.Sprintf("%s/devops_pipeline_%s_%s.sh", systemutil.GetWorkDir(), pipeline.SeqId, pipeline.Type)
-	err = os.WriteFile(scriptFile, []byte(scriptContent), 0777)
+	err = os.WriteFile(scriptFile, []byte(scriptContent), 0700)
 	if err != nil {
-		_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, "write pipeline script file failed: "+err.Error()))
+		report(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, "write pipeline script file failed: "+err.Error()))
 		return errors.Wrap(err, "write pipeline script file failed")
 	}
 	defer os.Remove(scriptFile)
 
 	output, err := command.RunCommand(scriptFile, []string{} /*args*/, systemutil.GetWorkDir(), nil)
 	if err != nil {
-		_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, "run pipeline failed: "+err.Error()+"\noutput: "+string(output)))
+		report(api.NewPipelineResponse(
+			pipeline.SeqId, StatusFailure,
+			"run pipeline failed: "+err.Error()+"\noutput: "+string(output),
+		))
 		return errors.Wrap(err, "run pipeline failed")
 	}
-	_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusSuccess, string(output)))
+	report(api.NewPipelineResponse(pipeline.SeqId, StatusSuccess, string(output)))
 	return nil
 }
 
-func runCommandPipelineWindows(pipeline *CommandPipeline, lines []string) error {
+func runCommandPipelineWindows(pipeline *CommandPipeline, lines []string, report StatusReporter) error {
 	buffer := bytes.Buffer{}
 
 	buffer.WriteString("@echo off\n")  // 关闭打印命令名称
@@ -141,22 +151,25 @@ func runCommandPipelineWindows(pipeline *CommandPipeline, lines []string) error 
 		buffer.WriteString(lines[i] + "\n")
 	}
 	scriptContent := buffer.String()
-	logs.Info("scriptContent:", scriptContent)
+	logs.Infof("executing pipeline seqId=%s", pipeline.SeqId)
 
 	scriptFile := fmt.Sprintf("%s/devops_pipeline_%s_%s.bat", systemutil.GetWorkDir(), pipeline.SeqId, pipeline.Type)
-	err := os.WriteFile(scriptFile, []byte(scriptContent), 0777)
+	err := os.WriteFile(scriptFile, []byte(scriptContent), 0700)
 	if err != nil {
-		_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, "write pipeline script file failed: "+err.Error()))
+		report(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, "write pipeline script file failed: "+err.Error()))
 		return errors.Wrap(err, "write pipeline script file failed")
 	}
 	defer os.Remove(scriptFile)
 
 	output, err := command.RunCommand(scriptFile, []string{} /*args*/, systemutil.GetWorkDir(), nil)
 	if err != nil {
-		_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusFailure, "run pipeline failed: "+err.Error()+"\noutput: "+string(output)))
+		report(api.NewPipelineResponse(
+			pipeline.SeqId, StatusFailure,
+			"run pipeline failed: "+err.Error()+"\noutput: "+string(output),
+		))
 		return errors.Wrapf(err, "run pipeline failed")
 	}
-	_, _ = api.UpdatePipelineStatus(api.NewPipelineResponse(pipeline.SeqId, StatusSuccess, string(output)))
+	report(api.NewPipelineResponse(pipeline.SeqId, StatusSuccess, string(output)))
 
 	return nil
 }

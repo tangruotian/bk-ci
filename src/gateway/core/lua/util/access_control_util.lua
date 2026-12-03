@@ -17,9 +17,9 @@
 -- SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 local _M = {}
 function _M:isAccess()
-    -- report服务和bkrepo服务不做频率限制
+    -- report/bkrepo/schedule/task 及 agent-gateway（企业 NAT 多机长连接/长轮询自带动静握手机制）不做网关单 IP 频率限制
     if ngx.var.service == 'report' or ngx.var.service == 'bkrepo' or ngx.var.service == 'schedule' or ngx.var.service ==
-        'task' then
+        'task' or ngx.var.service == 'agent-gateway' then
         return true
     end
 

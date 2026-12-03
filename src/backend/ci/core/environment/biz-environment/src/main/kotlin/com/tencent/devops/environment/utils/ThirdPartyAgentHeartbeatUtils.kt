@@ -71,6 +71,15 @@ class ThirdPartyAgentHeartbeatUtils @Autowired constructor(
         )
     }
 
+    // 旧网关没有注册任务快照。不能用空任务覆盖已有心跳，也不能读出已截断的任务列表重算忙碌数。
+    fun initializeIfAbsent(projectId: String, agentId: Long, heartbeat: NewHeartbeatInfo) {
+        redisOperation.setNxEx(
+            key = getNewHeartbeatKey(projectId, agentId),
+            value = JsonUtil.toJson(heartbeat, false),
+            expiredInSecond = expiredInSecond
+        )
+    }
+
     fun getNewHeartbeat(projectId: String, agentId: Long): NewHeartbeatInfo? {
         return redisOperation.get(getNewHeartbeatKey(projectId, agentId))?.let { build ->
             try {

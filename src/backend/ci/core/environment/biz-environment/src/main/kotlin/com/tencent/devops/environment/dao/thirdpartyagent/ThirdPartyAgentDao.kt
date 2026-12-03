@@ -34,6 +34,7 @@ import com.tencent.devops.common.api.util.JsonUtil
 import com.tencent.devops.common.api.util.PageUtil
 import com.tencent.devops.environment.model.AgentProps
 import com.tencent.devops.environment.pojo.EnvVar
+import com.tencent.devops.environment.pojo.enums.AgentTransportMode
 import com.tencent.devops.environment.pojo.enums.AgentType
 import com.tencent.devops.environment.pojo.thirdpartyagent.create.AgentPropsSource
 import com.tencent.devops.model.environment.tables.TEnvironmentThirdpartyAgent
@@ -256,6 +257,22 @@ class ThirdPartyAgentDao {
         }
     }
 
+    fun updateV2Status(
+        dslContext: DSLContext,
+        record: TEnvironmentThirdpartyAgentRecord,
+        expected: AgentStatus,
+        target: AgentStatus
+    ): Int = with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
+        dslContext.update(this)
+            .set(STATUS, target.status)
+            .where(ID.eq(record.id))
+            .and(PROJECT_ID.eq(record.projectId))
+            .and(TRANSPORT_MODE.eq(AgentTransportMode.WS_V2.name))
+            .and(STATUS.eq(expected.status))
+            .and(if (record.nodeId == null) NODE_ID.isNull else NODE_ID.eq(record.nodeId))
+            .execute()
+    }
+
     fun updateStatus(
         dslContext: DSLContext,
         id: Long,
@@ -358,6 +375,13 @@ class ThirdPartyAgentDao {
                 .where(ID.eq(id))
                 .and(PROJECT_ID.eq(projectId))
                 .fetchOne()
+        }
+    }
+
+    // 管理端批量变更网关的目标可能分属不同项目，按全局唯一的 Agent ID 回读最新配置。
+    fun listByIds(dslContext: DSLContext, ids: List<Long>): List<TEnvironmentThirdpartyAgentRecord> {
+        with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
+            return dslContext.selectFrom(this).where(ID.`in`(ids)).fetch()
         }
     }
 
@@ -727,6 +751,54 @@ class ThirdPartyAgentDao {
         with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
             return dslContext.selectFrom(this).where(PROJECT_ID.eq(projectId)).and(CREATE_WORKSPACE_NAME.isNotNull)
                 .and(NODE_ID.isNull).fetch()
+        }
+    }
+
+    fun updateTransportMode(
+        dslContext: DSLContext,
+        id: Long,
+        projectId: String,
+        mode: AgentTransportMode
+    ): Int {
+        with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
+            return dslContext.update(this)
+                .set(TRANSPORT_MODE, mode.name)
+                .where(ID.eq(id))
+                .and(PROJECT_ID.eq(projectId))
+                .execute()
+        }
+    }
+
+    fun listByTransportModeAndStatusGtId(
+        dslContext: DSLContext,
+        mode: AgentTransportMode,
+        status: Set<AgentStatus>,
+        startId: Long,
+        limit: Int = PageUtil.MAX_PAGE_SIZE
+    ): List<TEnvironmentThirdpartyAgentRecord> {
+        with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
+            val dsl = dslContext.selectFrom(this)
+                .where(ID.gt(startId))
+                .and(TRANSPORT_MODE.eq(mode.name))
+            if (status.isNotEmpty()) {
+                dsl.and(STATUS.`in`(status.map { it.status }))
+            }
+            return dsl.orderBy(ID.asc()).limit(limit).fetch()
+        }
+    }
+
+    fun countByTransportModeAndStatus(
+        dslContext: DSLContext,
+        mode: AgentTransportMode,
+        status: Set<AgentStatus>
+    ): Long {
+        with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
+            val dsl = dslContext.selectCount().from(this)
+                .where(TRANSPORT_MODE.eq(mode.name))
+            if (status.isNotEmpty()) {
+                dsl.and(STATUS.`in`(status.map { it.status }))
+            }
+            return dsl.fetchOne(0, Long::class.java) ?: 0L
         }
     }
 }

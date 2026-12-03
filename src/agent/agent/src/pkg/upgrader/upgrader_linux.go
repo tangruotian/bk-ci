@@ -75,6 +75,12 @@ func DoUpgradeAgent() error {
 		return nil
 	}
 
+	if agentChange {
+		if err := VerifyAndBackupAgentBeforeSwap(config.GetClienAgentFile()); err != nil {
+			return err
+		}
+	}
+
 	// Replace all files BEFORE killing any process. Linux allows overwriting
 	// binaries that are in use (inode-based), so the running process keeps the
 	// old binary in memory while the new one is written to disk. If we killed
@@ -285,7 +291,9 @@ func updatePrivateTmp(serviceName string) {
 	logs.Info("Successfully disabled PrivateTmp and restarted the service.")
 
 	// 修改脚本文件
-	if _, err := modifyScriptPrivateTmp(filepath.Join(systemutil.GetWorkDir(), config.ScriptFileInstallLinux)); err != nil {
+	if _, err := modifyScriptPrivateTmp(
+		filepath.Join(systemutil.GetWorkDir(), config.ScriptFileInstallLinux),
+	); err != nil {
 		logs.WithError(err).Error("modifyScriptPrivateTmp error")
 	}
 }

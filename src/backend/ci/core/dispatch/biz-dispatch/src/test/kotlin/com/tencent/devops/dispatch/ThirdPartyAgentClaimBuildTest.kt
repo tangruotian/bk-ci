@@ -24,10 +24,12 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import org.springframework.test.util.ReflectionTestUtils
-import java.util.concurrent.ExecutorService
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class ThirdPartyAgentClaimBuildTest {
     // 不设任何应答：领取过程中只要访问 Redis（包括加锁）就会抛异常
@@ -56,7 +58,7 @@ class ThirdPartyAgentClaimBuildTest {
 
     @AfterEach
     fun cleanup() {
-        (ReflectionTestUtils.getField(service, "askExecutor") as ExecutorService).shutdownNow()
+        service.shutdown()
     }
 
     @Test
@@ -67,6 +69,30 @@ class ThirdPartyAgentClaimBuildTest {
         assertEquals("b1", service.startBuild("p", "a", "secret", BuildJobType.ALL).data?.buildId)
         verify(exactly = 1) { environment.agentTaskStarted("p", "pipeline", "b1", "1", "a") }
         verify(exactly = 1) { events.dispatch(*anyVararg()) }
+    }
+
+    @Test
+    fun `消息服务阻塞时仍返回已认领的任务且只发起一次广播`() {
+        val release = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        every { dao.fetchOneQueueBuild(any(), "a", BuildJobType.ALL) } returns record(1)
+        every { dao.claimQueueBuild(any(), 1, "a") } returns true
+        every { events.dispatch(*anyVararg()) } answers {
+            started.countDown()
+            release.await(8, TimeUnit.SECONDS)
+            Unit
+        }
+        try {
+            val result = CompletableFuture.supplyAsync {
+                service.startBuild("p", "a", "secret", BuildJobType.ALL)
+            }
+            assertTrue(started.await(4, TimeUnit.SECONDS))
+            assertEquals("b1", result.get(3, TimeUnit.SECONDS).data?.buildId)
+            verify(exactly = 1) { events.dispatch(*anyVararg()) }
+            verify(exactly = 1) { dao.claimQueueBuild(any(), 1, "a") }
+        } finally {
+            release.countDown()
+        }
     }
 
     @Test

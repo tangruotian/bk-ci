@@ -259,7 +259,10 @@ func startByMode(workDir, serviceName, mode string) error {
 			printStep(msgf("Starting service %s via systemctl ...", "通过 systemctl 启动服务 %s ...", serviceName))
 			out, err := exec.Command("systemctl", "start", serviceName).CombinedOutput()
 			if err != nil {
-				return cliErrorf("systemctl start failed: %s (%v)", "systemctl start 失败: %s (%v)", strings.TrimSpace(string(out)), err)
+				return cliErrorf(
+					"systemctl start failed: %s (%v)",
+					"systemctl start 失败: %s (%v)", strings.TrimSpace(string(out)), err,
+				)
 			}
 			printStep(msgf("Service %s started", "服务 %s 已启动", serviceName))
 			return nil
@@ -270,7 +273,10 @@ func startByMode(workDir, serviceName, mode string) error {
 			printStep(msgf("Starting service %s via systemctl --user ...", "通过 systemctl --user 启动服务 %s ...", serviceName))
 			out, err := exec.Command("systemctl", "--user", "start", serviceName).CombinedOutput()
 			if err != nil {
-				return cliErrorf("systemctl --user start failed: %s (%v)", "systemctl --user start 失败: %s (%v)", strings.TrimSpace(string(out)), err)
+				return cliErrorf(
+					"systemctl --user start failed: %s (%v)",
+					"systemctl --user start 失败: %s (%v)", strings.TrimSpace(string(out)), err,
+				)
 			}
 			printStep(msgf("Service %s started", "服务 %s 已启动", serviceName))
 			return nil
@@ -352,15 +358,8 @@ func hasSystemdUnit(serviceName string) bool {
 	return err == nil
 }
 
-func installSystemd(workDir, serviceName string) error {
-	daemonPath := filepath.Join(workDir, daemonBinary())
-	if _, err := os.Stat(daemonPath); os.IsNotExist(err) {
-		return fmt.Errorf(msgf("daemon binary not found: %s", "守护进程二进制未找到: %s", daemonPath))
-	}
-	os.Chmod(daemonPath, 0755)
-	os.Chmod(filepath.Join(workDir, agentBinary()), 0755)
-
-	unit := fmt.Sprintf(`[Unit]
+func renderSystemdUnit(workDir, serviceName, daemonPath string) string {
+	return fmt.Sprintf(`[Unit]
 Description=BK-CI Agent Daemon (%s)
 After=network.target
 
@@ -371,10 +370,23 @@ ExecStart=%s
 WorkingDirectory=%s
 KillMode=none
 PrivateTmp=false
+Nice=-5
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=multi-user.target
 `, serviceName, workDir, workDir, daemonPath, workDir)
+}
+
+func installSystemd(workDir, serviceName string) error {
+	daemonPath := filepath.Join(workDir, daemonBinary())
+	if _, err := os.Stat(daemonPath); os.IsNotExist(err) {
+		return cliErrorf("daemon binary not found: %s", "守护进程二进制未找到: %s", daemonPath)
+	}
+	os.Chmod(daemonPath, 0755)
+	os.Chmod(filepath.Join(workDir, agentBinary()), 0755)
+
+	unit := renderSystemdUnit(workDir, serviceName, daemonPath)
 
 	unitPath := systemdUnitPath(serviceName)
 	if err := os.WriteFile(unitPath, []byte(unit), 0644); err != nil {
@@ -421,15 +433,10 @@ func hasUserSystemdUnit(serviceName string) bool {
 	return err == nil
 }
 
-func installUserSystemd(workDir, serviceName string) error {
-	daemonPath := filepath.Join(workDir, daemonBinary())
-	if _, err := os.Stat(daemonPath); os.IsNotExist(err) {
-		return fmt.Errorf(msgf("daemon binary not found: %s", "守护进程二进制未找到: %s", daemonPath))
-	}
-	os.Chmod(daemonPath, 0755)
-	os.Chmod(filepath.Join(workDir, agentBinary()), 0755)
-
-	unit := fmt.Sprintf(`[Unit]
+func renderUserSystemdUnit(workDir, serviceName, daemonPath string) string {
+	// 用户级 systemd 无 root 权限，不在此硬编码 Nice=-5 / OOMScoreAdjust=-500，
+	// 避免缺少 CAP_SYS_NICE / CAP_SYS_RESOURCE 时 unit 启动直接失败；由进程启动时 best-effort 尝试。
+	return fmt.Sprintf(`[Unit]
 Description=BK-CI Agent Daemon (%s)
 After=network.target
 
@@ -443,6 +450,17 @@ KillMode=none
 [Install]
 WantedBy=default.target
 `, serviceName, workDir, workDir, daemonPath, workDir)
+}
+
+func installUserSystemd(workDir, serviceName string) error {
+	daemonPath := filepath.Join(workDir, daemonBinary())
+	if _, err := os.Stat(daemonPath); os.IsNotExist(err) {
+		return cliErrorf("daemon binary not found: %s", "守护进程二进制未找到: %s", daemonPath)
+	}
+	os.Chmod(daemonPath, 0755)
+	os.Chmod(filepath.Join(workDir, agentBinary()), 0755)
+
+	unit := renderUserSystemdUnit(workDir, serviceName, daemonPath)
 
 	unitDir := userSystemdUnitDir()
 	os.MkdirAll(unitDir, 0755)
@@ -604,7 +622,7 @@ func startDirect(workDir string) error {
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf(msgf("start daemon failed: %v", "启动守护进程失败: %v", err))
+		return cliErrorf("start daemon failed: %v", "启动守护进程失败: %v", err)
 	}
 	printStep(msgf("Daemon started, PID=%d", "守护进程已启动, PID=%d", cmd.Process.Pid))
 	cmd.Process.Release()

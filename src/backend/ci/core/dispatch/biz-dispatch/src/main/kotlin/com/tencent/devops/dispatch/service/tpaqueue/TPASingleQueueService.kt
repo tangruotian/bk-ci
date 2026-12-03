@@ -14,6 +14,8 @@ import com.tencent.devops.dispatch.pojo.QueueDataContext
 import com.tencent.devops.dispatch.pojo.TPAMonitorEvent
 import com.tencent.devops.dispatch.pojo.ThirdPartyAgentDispatchData
 import com.tencent.devops.dispatch.service.ThirdPartyAgentService
+import com.tencent.devops.dispatch.service.v2.AgentV2DispatchHooks
+import com.tencent.devops.dispatch.service.v2.NoopAgentV2DispatchHooks
 import com.tencent.devops.dispatch.utils.DispatchLockCleanup
 import com.tencent.devops.dispatch.utils.DispatchStrategyExecutor
 import com.tencent.devops.dispatch.utils.DispatchStrategyExecutor.TryAgentResult
@@ -32,6 +34,7 @@ import com.tencent.devops.process.pojo.VmInfo
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.cloud.stream.function.StreamBridge
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 
 /**
@@ -48,6 +51,10 @@ class TPASingleQueueService @Autowired constructor(
     private val thirdPartyAgentBuildRedisUtils: ThirdPartyAgentBuildRedisUtils,
     private val thirdPartyAgentService: ThirdPartyAgentService
 ) {
+    @Autowired(required = false)
+    @Lazy
+    internal var agentV2DispatchHooks: AgentV2DispatchHooks = NoopAgentV2DispatchHooks()
+
     fun genAgentBuild(context: QueueContext, dataContext: QueueDataContext): Boolean {
         val data = dataContext.data
         val agent = dataContext.buildAgent ?: run {
@@ -169,6 +176,9 @@ class TPASingleQueueService @Autowired constructor(
 
         // 延迟队列轮训构建机状态监控
         runPostStep(data, agent, "dispatchAgentMonitor") { dispatchAgentMonitor(data) }
+
+        // V2 构建机走长连接直接推送（HTTP_V1 机器在此钩子内无操作）
+        runPostStep(data, agent, "dispatchV2Push") { agentV2DispatchHooks.onBuildEnqueued(data, agent) }
     }
 
     private inline fun runPostStep(

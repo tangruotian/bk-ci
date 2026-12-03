@@ -69,8 +69,8 @@ func TryCleanFile() {
 		}
 	}()
 
-	cleanDumpFile(config.GAgentConfig.LogsKeepHours)
-	cleanLogFile(config.GAgentConfig.LogsKeepHours)
+	cleanDumpFile(config.Snapshot().LogsKeepHours)
+	cleanLogFile(config.Snapshot().LogsKeepHours)
 }
 
 func cleanDumpFile(timeBeforeInHours int) {

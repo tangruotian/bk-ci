@@ -99,9 +99,21 @@ class ThirdPartyAgentPipelineDao {
         }
     }
 
+    fun failPending(dslContext: DSLContext, id: Long, message: String): Int {
+        with(TEnvironmentAgentPipeline.T_ENVIRONMENT_AGENT_PIPELINE) {
+            return dslContext.update(this)
+                .set(STATUS, PipelineStatus.FAILURE.status)
+                .set(UPDATED_TIME, LocalDateTime.now())
+                .set(RESPONSE, message)
+                .where(ID.eq(id).and(STATUS.eq(PipelineStatus.PENDING.status)))
+                .execute()
+        }
+    }
+
     fun updateStatus(
         dslContext: DSLContext,
         id: Long,
+        agentId: Long,
         status: PipelineStatus,
         response: String
     ): Int {
@@ -111,6 +123,7 @@ class ThirdPartyAgentPipelineDao {
                 .set(UPDATED_TIME, LocalDateTime.now())
                 .set(RESPONSE, response)
                 .where(ID.eq(id))
+                .and(AGENT_ID.eq(agentId))
                 .execute()
         }
     }

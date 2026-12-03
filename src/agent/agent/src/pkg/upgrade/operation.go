@@ -39,6 +39,7 @@ import (
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/common/utils/fileutil"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/config"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/constant"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/upgrader"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/codesign"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/command"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/systemutil"
@@ -139,6 +140,10 @@ func runUpgrader(action string) error {
 	}
 
 	if action != config.ActionUninstall {
+		// 旧进程先在签名校验后完成自检与备份，失败时继续服务。升级器在覆盖前复查，兼容旧版调用方。
+		if err := upgrader.VerifyAndBackupAgentBeforeSwap(config.GetClienAgentFile()); err != nil {
+			return err
+		}
 		action = config.ActionUpgrade
 	}
 	args := []string{"-action=" + action}

@@ -30,6 +30,9 @@
 
 package pipeline
 
-func RunPipeline(pipelineData map[string]interface{}) {
+// Available 由发行包构建标签确定，避免对空实现返回已受理。
+const Available = false
+
+func RunPipelineWithReporter(pipelineData map[string]interface{}, report StatusReporter) {
 	// 为外部出包使用
 }

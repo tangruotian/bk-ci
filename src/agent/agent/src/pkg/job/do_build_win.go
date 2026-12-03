@@ -151,7 +151,10 @@ func doBuild(
 	return nil
 }
 
-func StartProcessCmd(command string, args []string, workDir string, envMap map[string]string, runUser string) (*exec.Cmd, error) {
+func StartProcessCmd(
+	command string, args []string, workDir string,
+	envMap map[string]string, runUser string,
+) (*exec.Cmd, error) {
 	cmd := exec.Command(command)
 
 	// DEVOPS_AGENT_CLOSE_FD_INHERIT: optional fd isolation matching Windows' NoInheritHandles.
@@ -163,7 +166,7 @@ func StartProcessCmd(command string, args []string, workDir string, envMap map[s
 		sysProcAttr.NoInheritHandles = true
 	}
 	if envs.FetchEnvAndCheck(constant.DevopsAgentEnableNewConsole, "true") {
-		sysProcAttr.CreationFlags = constant.WinCommandNewConsole
+		sysProcAttr.CreationFlags |= constant.WinCommandNewConsole
 		logs.Info("DEVOPS_AGENT_ENABLE_NEW_CONSOLE enabled")
 	}
 	cmd.SysProcAttr = sysProcAttr
@@ -194,7 +197,9 @@ func StartProcessCmd(command string, args []string, workDir string, envMap map[s
 	logs.Info("cmd.workDir: ", cmd.Dir)
 	logs.Info("runUser: ", runUser)
 
-	err = cmd.Start()
+	// 控制面处于 ABOVE_NORMAL 时显式以 NORMAL_PRIORITY_CLASS 启动构建进程，
+	// 既保活控制面心跳，又避免干扰构建或游戏性能压测的正常调度。
+	err = process.StartCmd(cmd)
 	if err != nil {
 		return nil, err
 	}

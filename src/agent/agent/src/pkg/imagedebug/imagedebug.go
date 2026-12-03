@@ -1,3 +1,30 @@
+/*
+ * Tencent is pleased to support the open source community by making BK-CI 蓝鲸持续集成平台 available.
+ *
+ * Copyright (C) 2019 Tencent.  All rights reserved.
+ *
+ * BK-CI 蓝鲸持续集成平台 is licensed under the MIT license.
+ *
+ * A copy of the MIT License is included in this file.
+ *
+ *
+ * Terms of the MIT License:
+ * ---------------------------------------------------
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+ * documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+ * LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
 package imagedebug
 
 import (
@@ -65,7 +92,10 @@ func DoImageDebug(debugInfo *api.ImageDebug) {
 
 	group, ctx := errgroup.WithContext(c)
 
-	filedLog := imageDebugLogs.WithField("buildId", debugInfo.BuildId).WithField("vmseqId", debugInfo.VmSeqId).WithField("userId", debugInfo.DebugUserId)
+	filedLog := imageDebugLogs.
+		WithField("buildId", debugInfo.BuildId).
+		WithField("vmseqId", debugInfo.VmSeqId).
+		WithField("userId", debugInfo.DebugUserId)
 
 	// 新建docker容器
 	group.Go(func() error {
@@ -90,9 +120,11 @@ func DoImageDebug(debugInfo *api.ImageDebug) {
 
 	// 上报结束并附带错误信息
 	if err := group.Wait(); err != nil {
+		errMsg := i18n.Localize("DockerImageDebugError", map[string]interface{}{"err": err.Error()})
+		notifyDebugReady(debugInfo.DebugId, "", errMsg)
 		_, err2 := api.FinishDockerDebug(debugInfo, false, "", &api.Error{
 			ErrorType:    api.DockerImageDebugErrorEnum.Type,
-			ErrorMessage: i18n.Localize("DockerImageDebugError", map[string]interface{}{"err": err.Error()}),
+			ErrorMessage: errMsg,
 			ErrorCode:    api.DockerImageDebugErrorEnum.Code,
 		})
 		if err2 != nil {
@@ -106,14 +138,16 @@ func checkDebugStatus(
 	debugId int64,
 	debugDone *OnceChan[struct{}],
 ) error {
+	// 容器启动失败时立即响应取消，避免等待下一次五分钟轮询。
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-debugDone.C:
 			return nil
 		case <-ctx.Done():
 			return nil
-		default:
-			time.Sleep(5 * time.Minute)
+		case <-ticker.C:
 			result, err := api.FetchDockerDebugStatus(debugId)
 			if err != nil {
 				imageDebugLogs.WithError(err).Error("request FetchDockerDebugStatus error")
@@ -173,7 +207,11 @@ func CreateDebugContainer(
 	}
 	if ok {
 		imageDebugLogs.Infof("use local exist container %s", containerId)
-		containerReady.C <- containerId
+		select {
+		case containerReady.C <- containerId:
+		case <-ctx.Done():
+			return nil
+		}
 		containerReady.SafeClose()
 		return nil
 	}
@@ -225,7 +263,10 @@ func CreateDebugContainer(
 	}
 
 	// 创建容器
-	containerName := fmt.Sprintf("%s%s-%s-%s", DebugContainerHeader, debugInfo.BuildId, debugInfo.VmSeqId, util.RandStringRunes(8))
+	containerName := fmt.Sprintf(
+		"%s%s-%s-%s",
+		DebugContainerHeader, debugInfo.BuildId, debugInfo.VmSeqId, util.RandStringRunes(8),
+	)
 	createArgs, err := buildDebugCreateArgs(containerName, imageStr, debugInfo)
 	if err != nil {
 		errMsg := i18n.Localize("CreateContainerError", map[string]interface{}{"name": containerName, "err": err.Error()})
@@ -235,7 +276,10 @@ func CreateDebugContainer(
 	creatID, err := runner.CreateContainer(ctx, createArgs)
 	if err != nil {
 		imageDebugLogs.WithError(err).Errorf("create container %s error", containerName)
-		return errors.New(i18n.Localize("CreateContainerError", map[string]interface{}{"name": containerName, "err": err.Error()}))
+		return errors.New(i18n.Localize("CreateContainerError", map[string]interface{}{
+			"name": containerName,
+			"err":  err.Error(),
+		}))
 	}
 
 	defer func() {
@@ -252,12 +296,19 @@ func CreateDebugContainer(
 	// 启动容器
 	if err := runner.StartContainer(ctx, creatID); err != nil {
 		imageDebugLogs.Error(fmt.Sprintf("start container %s error ", creatID), err)
-		return errors.New(i18n.Localize("StartContainerError", map[string]interface{}{"name": containerName, "err": err.Error()}))
+		return errors.New(i18n.Localize("StartContainerError", map[string]interface{}{
+			"name": containerName,
+			"err":  err.Error(),
+		}))
 	}
 
 	// 等待容器结束，处理错误信息
 	// docker 容器已经准备就绪了
-	containerReady.C <- creatID
+	select {
+	case containerReady.C <- creatID:
+	case <-ctx.Done():
+		return nil
+	}
 
 	waitDone := make(chan struct{})
 	var waitCode int64
@@ -271,7 +322,10 @@ func CreateDebugContainer(
 	case <-waitDone:
 		if waitErr != nil {
 			imageDebugLogs.Error(fmt.Sprintf("wait container %s over error ", creatID), waitErr)
-			return errors.New(i18n.Localize("WaitContainerError", map[string]interface{}{"name": containerName, "err": waitErr.Error()}))
+			return errors.New(i18n.Localize("WaitContainerError", map[string]interface{}{
+				"name": containerName,
+				"err":  waitErr.Error(),
+			}))
 		}
 		if waitCode != 0 {
 			imageDebugLogs.Warn(fmt.Sprintf("wait container %s over status not 0, exit code %d", creatID, waitCode))
@@ -279,7 +333,11 @@ func CreateDebugContainer(
 			if err != nil {
 				imageDebugLogs.Error("get container error", err)
 			}
-			return errors.New(i18n.Localize("ContainerExitCodeNotZero", map[string]interface{}{"name": containerName, "code": waitCode, "msg": containerLog}))
+			return errors.New(i18n.Localize("ContainerExitCodeNotZero", map[string]interface{}{
+				"name": containerName,
+				"code": waitCode,
+				"msg":  containerLog,
+			}))
 		}
 	case <-debugDone.C:
 		return nil
@@ -289,7 +347,10 @@ func CreateDebugContainer(
 	return nil
 }
 
-func checkLoclRunningContainer(ctx context.Context, runner *dockercli.Runner, buildId string, vmId string) (string, bool, error) {
+func checkLoclRunningContainer(
+	ctx context.Context, runner *dockercli.Runner,
+	buildId string, vmId string,
+) (string, bool, error) {
 	conList, err := runner.ListContainers(ctx, false)
 	if err != nil {
 		return "", false, err
@@ -333,14 +394,20 @@ func buildDebugCreateArgs(containerName, image string, debugInfo *api.ImageDebug
 func parseDebugContainerMountArgs(debugInfo *api.ImageDebug) ([]string, error) {
 	var args []string
 	if config.GAgentConfig.JdkDirPath != "" {
-		args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s,readonly", config.GAgentConfig.JdkDirPath, "/usr/local/jre"))
+		args = append(args, "--mount", fmt.Sprintf(
+			"type=bind,source=%s,target=%s,readonly",
+			config.GAgentConfig.JdkDirPath, "/usr/local/jre",
+		))
 	}
 
 	workDir := systemutil.GetWorkDir()
 	dataDir := debugInfo.Workspace
 	if dataDir != constant.DockerNoMount {
 		if dataDir == "" {
-			dataDir = fmt.Sprintf("%s/%s/data/%s/%s", workDir, job_docker.LocalDockerWorkSpaceDirName, debugInfo.PipelineId, debugInfo.VmSeqId)
+			dataDir = fmt.Sprintf(
+				"%s/%s/data/%s/%s",
+				workDir, job_docker.LocalDockerWorkSpaceDirName, debugInfo.PipelineId, debugInfo.VmSeqId,
+			)
 		}
 		err := systemutil.MkDir(dataDir)
 		if err != nil && !os.IsExist(err) {
@@ -348,7 +415,10 @@ func parseDebugContainerMountArgs(debugInfo *api.ImageDebug) ([]string, error) {
 		}
 		args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s", dataDir, constant.DockerDataDir))
 	}
-	logsDir := fmt.Sprintf("%s/%s/logs/%s/%s", workDir, job_docker.LocalDockerWorkSpaceDirName, debugInfo.BuildId, debugInfo.VmSeqId)
+	logsDir := fmt.Sprintf(
+		"%s/%s/logs/%s/%s",
+		workDir, job_docker.LocalDockerWorkSpaceDirName, debugInfo.BuildId, debugInfo.VmSeqId,
+	)
 	err := systemutil.MkDir(logsDir)
 	if err != nil && !os.IsExist(err) {
 		return nil, errors.Wrapf(err, "create local logs dir %s error", logsDir)
@@ -413,7 +483,7 @@ func CreateExecServer(
 	}
 
 	imageDebugLogs.WithField("port", port).Info("debug server start")
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	server := InitRouter(ctx, backend, conf, errChan)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -423,17 +493,19 @@ func CreateExecServer(
 	}()
 
 	// 等待容器启动后创建登录调试链接
-	containerId, ok := <-containerReady.C
-	if !ok {
-		imageDebugLogs.Warn("CreateExecServer containerReady chan is closed")
+	var containerId string
+	select {
+	case <-ctx.Done():
 		return nil
-	}
-
-	// 检查下httpserver 是否有报错有报错直接退出，没有则继续
-	if len(errChan) > 0 {
-		err = <-errChan
-		imageDebugLogs.WithError(err).Error("start exec server error")
+	case <-debugDone.C:
+		return nil
+	case err = <-errChan:
 		return errors.Wrap(err, "start exec server error")
+	case id, ok := <-containerReady.C:
+		if !ok {
+			return nil
+		}
+		containerId = id
 	}
 
 	exec, err := backend.CreateExecNoHttp(&WebSocketConfig{
@@ -446,10 +518,14 @@ func CreateExecServer(
 		return err
 	}
 
-	url := fmt.Sprintf("ws://%s:%d/start_exec?exec_id=%s&container_id=%s&token=%s", config.GAgentEnv.GetAgentIp(), conf.Port, exec.ID, containerId, token)
+	url := fmt.Sprintf(
+		"ws://%s:%d/start_exec?exec_id=%s&container_id=%s&token=%s",
+		config.GAgentEnv.GetAgentIp(), conf.Port, exec.ID, containerId, token,
+	)
 
 	// 上报结束并附带 url
 	imageDebugLogs.WithField("execId", exec.ID).Info("ws url created")
+	notifyDebugReady(debugInfo.DebugId, url, "")
 	_, err = api.FinishDockerDebug(debugInfo, true, url, nil)
 	if err != nil {
 		imageDebugLogs.WithError(err).Error("post image debug url error")
