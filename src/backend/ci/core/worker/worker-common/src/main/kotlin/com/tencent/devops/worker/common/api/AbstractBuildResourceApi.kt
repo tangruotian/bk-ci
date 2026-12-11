@@ -68,6 +68,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+import okhttp3.ConnectionPool
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -79,14 +80,54 @@ import org.slf4j.LoggerFactory
 @Suppress("ALL")
 abstract class AbstractBuildResourceApi : WorkerRestApiSDK {
 
+    // 注意：requestForResponse / request 是 protected 成员，属于子类可见的二进制接口，
+    // 保持原签名不变（不追加默认参数），避免仓库外预编译的子类/调用方出现 NoSuchMethodError。
     protected fun requestForResponse(
         request: Request,
         connectTimeoutInSec: Long? = null,
         readTimeoutInSec: Long? = null,
         writeTimeoutInSec: Long? = null,
         retryCount: Int = DEFAULT_RETRY_TIME
+    ): Response = doRequestForResponse(
+        request = request,
+        connectTimeoutInSec = connectTimeoutInSec,
+        readTimeoutInSec = readTimeoutInSec,
+        writeTimeoutInSec = writeTimeoutInSec,
+        retryCount = retryCount,
+        logSuccess = true,
+        baseClient = okHttpClient
+    )
+
+    /**
+     * 心跳专用请求：使用进程级独立的 heartbeatOkHttpClient，且 2xx 成功不打印请求日志
+     * （心跳每 2 秒一次，成功状态由 HeartbeatLogState 汇总输出）；非 2xx、异常与重试日志保持不变。
+     */
+    protected fun requestHeartbeat(
+        request: Request,
+        errorMessage: String,
+        connectTimeoutInSec: Long? = null,
+        readTimeoutInSec: Long? = null,
+        writeTimeoutInSec: Long? = null
+    ): String = doRequest(
+        request = request,
+        errorMessage = errorMessage,
+        connectTimeoutInSec = connectTimeoutInSec,
+        readTimeoutInSec = readTimeoutInSec,
+        writeTimeoutInSec = writeTimeoutInSec,
+        logSuccess = false,
+        baseClient = heartbeatOkHttpClient
+    )
+
+    private fun doRequestForResponse(
+        request: Request,
+        connectTimeoutInSec: Long?,
+        readTimeoutInSec: Long?,
+        writeTimeoutInSec: Long?,
+        retryCount: Int,
+        logSuccess: Boolean,
+        baseClient: OkHttpClient
     ): Response {
-        val builder = okHttpClient.newBuilder()
+        val builder = baseClient.newBuilder()
         if (connectTimeoutInSec != null) {
             builder.connectTimeout(connectTimeoutInSec, TimeUnit.SECONDS)
         }
@@ -99,7 +140,9 @@ abstract class AbstractBuildResourceApi : WorkerRestApiSDK {
         val httpClient = builder.build()
         val retryFlag = try {
             val response = httpClient.newCall(request).execute()
-            logger.info("Request($request) with code ${response.code}")
+            if (logSuccess || !response.isSuccessful) {
+                logger.info("Request($request) with code ${response.code}")
+            }
 
             if (retryCodes.contains(response.code)) { // 网关502,503，可重试
                 true
@@ -175,7 +218,15 @@ abstract class AbstractBuildResourceApi : WorkerRestApiSDK {
                 "Fail to request($request), retry after $sleepTimeMills ms"
             )
             Thread.sleep(sleepTimeMills)
-            return requestForResponse(request, connectTimeoutInSec, readTimeoutInSec, writeTimeoutInSec, retryCount - 1)
+            return doRequestForResponse(
+                request = request,
+                connectTimeoutInSec = connectTimeoutInSec,
+                readTimeoutInSec = readTimeoutInSec,
+                writeTimeoutInSec = writeTimeoutInSec,
+                retryCount = retryCount - 1,
+                logSuccess = logSuccess,
+                baseClient = baseClient
+            )
         } else {
             logger.error("Fail to request($request), try to retry $DEFAULT_RETRY_TIME")
             throw HttpRetryException("Fail to request($request), try to retry $DEFAULT_RETRY_TIME", 999)
@@ -188,13 +239,34 @@ abstract class AbstractBuildResourceApi : WorkerRestApiSDK {
         connectTimeoutInSec: Long? = null,
         readTimeoutInSec: Long? = null,
         writeTimeoutInSec: Long? = null
+    ): String = doRequest(
+        request = request,
+        errorMessage = errorMessage,
+        connectTimeoutInSec = connectTimeoutInSec,
+        readTimeoutInSec = readTimeoutInSec,
+        writeTimeoutInSec = writeTimeoutInSec,
+        logSuccess = true,
+        baseClient = okHttpClient
+    )
+
+    private fun doRequest(
+        request: Request,
+        errorMessage: String,
+        connectTimeoutInSec: Long?,
+        readTimeoutInSec: Long?,
+        writeTimeoutInSec: Long?,
+        logSuccess: Boolean,
+        baseClient: OkHttpClient
     ): String {
 
-        requestForResponse(
+        doRequestForResponse(
             request = request,
             connectTimeoutInSec = connectTimeoutInSec,
             readTimeoutInSec = readTimeoutInSec,
-            writeTimeoutInSec = writeTimeoutInSec
+            writeTimeoutInSec = writeTimeoutInSec,
+            retryCount = DEFAULT_RETRY_TIME,
+            logSuccess = logSuccess,
+            baseClient = baseClient
         ).use { response ->
             if (!response.isSuccessful) {
                 val responseContent = response.body?.string()
@@ -287,6 +359,8 @@ abstract class AbstractBuildResourceApi : WorkerRestApiSDK {
         private const val CONNECT_TIMEOUT = 5L
         private const val READ_TIMEOUT = 60L
         private const val WRITE_TIMEOUT = 60L
+        private const val HEARTBEAT_RW_TIMEOUT = 10L
+        private const val HEARTBEAT_MAX_IDLE_CONNECTIONS = 2
         private val retryCodes = arrayOf(502, 503, 504)
         val logger = LoggerFactory.getLogger(AbstractBuildResourceApi::class.java)!!
         private val gateway = AgentEnv.getGateway()
@@ -310,6 +384,42 @@ abstract class AbstractBuildResourceApi : WorkerRestApiSDK {
             logger.info("Get the request header - $map")
             return map
         }
+
+        /**
+         * 心跳专用 OkHttpClient：进程级单例（companion），无论有多少个 AbstractBuildResourceApi 子类实例都只有一份。
+         *
+         * 独立的 ConnectionPool 让心跳使用自己的 TCP 连接：
+         * - 服务端/网关为 HTTP/2 时，通用 client 会把心跳与大文件上传、日志批量上报复用到同一条连接上，
+         *   受 TCP 队头阻塞与流控影响；独立连接可避免这一点；
+         * - 心跳连接池只保留少量空闲连接，避免复用到被大流量请求长时间占用的连接。
+         * 注意：OkHttp 的 ConnectionPool 只限制"空闲连接"数，同步 execute() 也不受 Dispatcher 并发上限约束，
+         * 因此这里的隔离目标是"连接"，而非"连接数/排队"，无需独立 Dispatcher。
+         * 不会泄漏线程：ConnectionPool 的清理任务运行在 OkHttp 全局共享的 TaskRunner 上。
+         */
+        private val heartbeatOkHttpClient: OkHttpClient by lazy {
+            val trustManager = TrustAllManager()
+            val sslContext = SSLContext.getInstance("SSL")
+            sslContext.init(null, arrayOf<TrustManager>(trustManager), java.security.SecureRandom())
+            OkHttpClient.Builder()
+                .connectTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
+                .readTimeout(HEARTBEAT_RW_TIMEOUT, TimeUnit.SECONDS)
+                .writeTimeout(HEARTBEAT_RW_TIMEOUT, TimeUnit.SECONDS)
+                .connectionPool(ConnectionPool(HEARTBEAT_MAX_IDLE_CONNECTIONS, 5, TimeUnit.MINUTES))
+                .sslSocketFactory(sslContext.socketFactory, trustManager)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+        }
+    }
+
+    // 与实例级 trustAllCerts 行为一致（信任全部证书），供 companion 中的心跳 client 使用。
+    private class TrustAllManager : X509TrustManager {
+        @Throws(CertificateException::class)
+        override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+
+        @Throws(CertificateException::class)
+        override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+
+        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
     }
 
     private fun sslSocketFactory(): SSLSocketFactory {

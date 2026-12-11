@@ -30,6 +30,10 @@
     <property name="pattern"
               value="[%date{dd MMM yyyy;HH:mm:ss.SSS}][%thread] %-5level %logger{36}:%method:%line - %msg%n"/>
     <contextName>logback</contextName>
+    <!-- 退出时只等待异步队列落盘、不停止 LoggerContext：
+         DefaultShutdownHook 会 stop 整个 context，与其他并发执行的 JVM shutdown hook（杀进程树、日志服务停止）
+         竞争，导致这些 hook 中打印的日志被丢弃。详见 AsyncLogDrainShutdownHook。 -->
+    <shutdownHook class="com.tencent.devops.worker.common.logger.AsyncLogDrainShutdownHook"/>
 
     <!--输出到文件-->
     <appender name="file" class="ch.qos.logback.core.rolling.RollingFileAppender">
@@ -44,6 +48,16 @@
             <pattern>${pattern}</pattern>
             <charset>UTF-8</charset>
         </encoder>
+    </appender>
+
+    <!-- 异步非阻塞落盘：磁盘 I/O 打满时队列满直接丢弃日志，绝不阻塞心跳线程 -->
+    <appender name="asyncFile" class="ch.qos.logback.classic.AsyncAppender">
+        <queueSize>4096</queueSize>
+        <discardingThreshold>0</discardingThreshold>
+        <neverBlock>true</neverBlock>
+        <includeCallerData>true</includeCallerData>
+        <maxFlushTime>2000</maxFlushTime>
+        <appender-ref ref="file"/>
     </appender>
 
     <!--本地备份log-->
@@ -61,11 +75,20 @@
         </encoder>
     </appender>
 
+    <appender name="asyncRuntime" class="ch.qos.logback.classic.AsyncAppender">
+        <queueSize>2048</queueSize>
+        <discardingThreshold>0</discardingThreshold>
+        <neverBlock>true</neverBlock>
+        <includeCallerData>true</includeCallerData>
+        <maxFlushTime>2000</maxFlushTime>
+        <appender-ref ref="runtime"/>
+    </appender>
+
     <logger name="com.tencent.devops.worker.common.api.log.LogResourceApi" level="INFO" additivity="false">
-        <appender-ref ref="runtime" />
+        <appender-ref ref="asyncRuntime" />
     </logger>
 
     <root level="INFO">
-        <appender-ref ref="file"/>
+        <appender-ref ref="asyncFile"/>
     </root>
 </configuration>

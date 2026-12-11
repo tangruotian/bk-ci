@@ -31,6 +31,7 @@ import com.tencent.devops.common.api.enums.OSType
 import com.tencent.devops.process.utils.PIPELINE_ELEMENT_ID
 import com.tencent.devops.worker.common.ErrorMsgLogUtil
 import com.tencent.devops.worker.common.env.AgentEnv
+import com.tencent.devops.worker.common.logger.AsyncLogDrainer
 import com.tencent.process.BkProcessTree
 import com.tencent.process.EnvVars
 import org.slf4j.LoggerFactory
@@ -75,6 +76,8 @@ object KillBuildProcessTree {
                     val killedProcessIds = killProcessTree(projectId, buildId, vmSeqId)
                     logger.info("kill process tree done, ${killedProcessIds.size} process(s) killed, " +
                         "pid(s): $killedProcessIds")
+                    // 等待本 hook 打印的日志落盘（logback 异步 appender，且各 shutdown hook 并发执行）
+                    AsyncLogDrainer.awaitDrained()
                 }
             })
         } catch (t: Throwable) {

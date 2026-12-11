@@ -129,7 +129,7 @@ class BuildResourceApi : AbstractBuildResourceApi(), BuildSDKApi {
             HEARTBEAT_FAIL,
             AgentEnv.getLocaleLanguage()
         )
-        val responseContent = request(
+        val responseContent = requestHeartbeat(
             request = request,
             connectTimeoutInSec = 5L,
             errorMessage = errorMessage,

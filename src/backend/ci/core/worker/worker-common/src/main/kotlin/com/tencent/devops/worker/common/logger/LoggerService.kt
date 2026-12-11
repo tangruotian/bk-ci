@@ -311,7 +311,11 @@ object LoggerService {
     private fun addStopHook(loggerService: LoggerService) {
         try {
             Runtime.getRuntime().addShutdownHook(object : Thread() {
-                override fun run() = loggerService.stop()
+                override fun run() {
+                    loggerService.stop()
+                    // 等待本 hook 打印的日志落盘（logback 异步 appender，且各 shutdown hook 并发执行）
+                    AsyncLogDrainer.awaitDrained()
+                }
             })
         } catch (ignore: Throwable) {
             logger.warn("Fail to add shutdown hook", ignore)

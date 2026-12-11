@@ -159,7 +159,7 @@ open class EngineBuildResourceApi : AbstractBuildResourceApi(), EngineBuildSDKAp
         val errorMessage = MessageUtil.getMessageByLocale(
             HEARTBEAT_FAIL, AgentEnv.getLocaleLanguage()
         )
-        val responseContent = request(
+        val responseContent = requestHeartbeat(
             request = request,
             connectTimeoutInSec = 5L,
             errorMessage = errorMessage,
