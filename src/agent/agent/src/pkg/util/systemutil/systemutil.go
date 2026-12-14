@@ -49,7 +49,23 @@ import (
 
 var GExecutableDir string
 
-var DevopsGateway string
+// 网关热更新与后台 IP 探测并行，复制地址后立即释放锁，避免探测阻塞配置下发。
+var (
+	gatewayMu     sync.RWMutex
+	devopsGateway string
+)
+
+func SetDevopsGateway(value string) {
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	devopsGateway = value
+}
+
+func GetDevopsGateway() string {
+	gatewayMu.RLock()
+	defer gatewayMu.RUnlock()
+	return devopsGateway
+}
 
 type agentIPCandidate struct {
 	ip          string
@@ -236,23 +252,38 @@ func GetAgentIp(ignoreIps []string) string {
 
 func resolveAgentIP(ignoreIps []string) string {
 	fallbackIp := "127.0.0.1"
+	selection := agentIPSelection{}
 	routeIp, err := getLocalIp()
+	selection.routeIP = routeIp
 	if err == nil {
 		if !shouldIgnoreIP(routeIp, ignoreIps) {
 			fallbackIp = routeIp
 		}
 	} else {
-		logs.Warn("failed to get ip by udp", err)
+		// 暂存路由探测错误，结合最终选址结果统一记录，避免每轮重复输出 WARN。
+		selection.reason = fmt.Sprintf("failed to get ip by udp: %v", err)
 	}
 
 	candidates, err := listAgentIPCandidates(routeIp, ignoreIps)
 	if err != nil || len(candidates) == 0 {
+		// 回退时也记录实际返回的地址和原因，确保从正常选址进入回退、
+		// 或从回退恢复到同一 IP 时，都能被日志状态比较识别。
+		selection.fallback = true
+		selection.candidate.ip = fallbackIp
+		if err != nil {
+			selection.reason += fmt.Sprintf("; list interfaces failed: %v", err)
+		} else {
+			selection.reason += "; no eligible interface addresses"
+		}
+		selection.reason = strings.TrimPrefix(selection.reason, "; ")
+		agentIPStatus.record(agentIPNow(), selection)
 		return fallbackIp
 	}
 
 	selected := candidates[0]
-	logs.Infof("select agent ip=%s routeIp=%s iface=%s desc=%s virtual=%t score=%d",
-		selected.ip, routeIp, selected.ifaceName, selected.description, selected.isVirtual, selected.score)
+	// 保存完整选址快照，让路由、网卡及评分变化与 IP 变化一样及时可见。
+	selection.candidate = selected
+	agentIPStatus.record(agentIPNow(), selection)
 	return selected.ip
 }
 
@@ -432,6 +463,7 @@ func isLikelyVirtualInterface(name string) bool {
 
 // ExitProcess flushes logs and exits with the given code.
 func ExitProcess(exitCode int) {
+	runExitHooks()
 	logs.Close()
 	os.Exit(exitCode)
 }
@@ -482,7 +514,7 @@ func CheckProcess(name string, totalLocked bool) bool {
 
 // getLocalIp 网关初始化顺序在前, 上报与devops网关通信的网卡ip
 func getLocalIp() (string, error) {
-	gateway := DevopsGateway
+	gateway := GetDevopsGateway()
 	if !strings.HasPrefix(gateway, "http") {
 		gateway = "http://" + gateway
 	}

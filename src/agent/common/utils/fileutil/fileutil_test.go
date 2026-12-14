@@ -133,33 +133,17 @@ func TestGetPid(t *testing.T) {
 }
 
 func TestWriteString(t *testing.T) {
-	type args struct {
-		file string
-		str  string
+	path := filepath.Join(t.TempDir(), "writeFile")
+	for _, value := range []string{"original", "new"} {
+		if err := WriteString(path, value); err != nil {
+			t.Fatal(err)
+		}
 	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "测试写入文件内容",
-			args: args{
-				file: "testdata/writeFile_temp",
-			},
-			wantErr: false,
-		},
+	if data, err := os.ReadFile(path); err != nil || string(data) != "new" {
+		t.Fatalf("file content %q, err=%v", data, err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := WriteString(tt.args.file, tt.args.str); (err != nil) != tt.wantErr {
-				t.Errorf("WriteString() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-	// 删除文件测试
-	if err := TryRemoveFile("testdata/writeFile_temp"); err != nil {
-		t.Errorf("TryRemoveFile() error = %v, wantErr %v", err, false)
+	if err := TryRemoveFile(path); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -240,8 +224,8 @@ func TestUnzip(t *testing.T) {
 		{
 			name: "正常的相对路径",
 			files: map[string]string{
-				"normal.txt":       "normal file",
-				"subdir/file.txt":  "normal subdir file",
+				"normal.txt":      "normal file",
+				"subdir/file.txt": "normal subdir file",
 			},
 			wantErr: false,
 			validate: func(t *testing.T, targetDir string) {
@@ -298,24 +282,24 @@ func TestUnzipZipSlip(t *testing.T) {
 	tempDir := t.TempDir()
 
 	tests := []struct {
-		name         string
+		name          string
 		maliciousName string
-		wantErr      bool
+		wantErr       bool
 	}{
 		{
-			name:         "防止路径遍历攻击-三层上级目录",
+			name:          "防止路径遍历攻击-三层上级目录",
 			maliciousName: "../../../etc/passwd",
-			wantErr:      true,
+			wantErr:       true,
 		},
 		{
-			name:         "防止路径遍历攻击-子目录中的上级遍历",
+			name:          "防止路径遍历攻击-子目录中的上级遍历",
 			maliciousName: "subdir/../../outside.txt",
-			wantErr:      true,
+			wantErr:       true,
 		},
 		{
-			name:         "防止路径遍历攻击-单层上级目录",
+			name:          "防止路径遍历攻击-单层上级目录",
 			maliciousName: "../outside.txt",
-			wantErr:      true,
+			wantErr:       true,
 		},
 	}
 

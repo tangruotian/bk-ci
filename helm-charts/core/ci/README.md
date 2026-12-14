@@ -286,7 +286,6 @@ HPA设置
 | `bkCiDockerRegistryUser`  | Docker仓库用户 | `""` |
 | `bkCiDockerUrl`  | Docker的web入口 | `""` |
 | `bkCiDocsUrl`  | 文档地址 | `https://docs.bkci.net/` |
-| `bkCiEnvironmentAgentCollectorOn`  | 第三方构建机状态上报 | `true` |
 | `bkCiEsClusterName`  | ES的集群名 | `devops` |
 | `bkCiFqdn`  | CI的其他域名,空格分隔 | `""` |
 | `bkCiFqdnCert`  | BKCI站点的HTTPS证书存储位置 | `""` |

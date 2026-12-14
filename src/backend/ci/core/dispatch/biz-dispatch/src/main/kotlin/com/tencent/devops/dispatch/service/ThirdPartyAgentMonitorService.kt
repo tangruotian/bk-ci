@@ -271,8 +271,7 @@ class ThirdPartyAgentMonitorService @Autowired constructor(
                 System.currentTimeMillis() - self.timestampmilli() > TimeUnit.MINUTES.toMillis(ROLLBACK_MIN)
             }
             // Agent发起领取超过x分钟没有启动，基本上存在问题需要重回队列以便被再次调度到
-            if (outTime) {
-                thirdPartyAgentBuildDao.updateStatus(dslContext, record.id, PipelineTaskStatus.QUEUE, null)
+            if (outTime && thirdPartyAgentBuildDao.rollbackQueueBuild(dslContext, record.id, record.agentId)) {
                 val sb = StringBuilder()
                 sb.append(
                     I18nUtil.getCodeLanMessage(

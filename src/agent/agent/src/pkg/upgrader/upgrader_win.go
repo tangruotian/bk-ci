@@ -119,6 +119,15 @@ func DoUpgradeAgent() error {
 			logs.WithError(err).Warn("check daemon upgrade file change failed")
 		}
 	}
+	agentChange, err := checkUpgradeFileChange(config.GetClienAgentFile())
+	if err != nil {
+		logs.WithError(err).Warn("check agent upgrade file change failed")
+	}
+	if agentChange {
+		if checkErr := VerifyAndBackupAgentBeforeSwap(config.GetClienAgentFile()); checkErr != nil {
+			return checkErr
+		}
+	}
 	// TASK mode: kill daemon now so we can overwrite the binary directly.
 	// SERVICE mode: defer daemon kill until after file replacement (see below).
 	daemonPid := 0
@@ -129,10 +138,6 @@ func DoUpgradeAgent() error {
 		}
 	}
 
-	agentChange, err := checkUpgradeFileChange(config.GetClienAgentFile())
-	if err != nil {
-		logs.WithError(err).Warn("check agent upgrade file change failed")
-	}
 	agentPid := 0
 	if agentChange {
 		agentPid, err = tryKillAgentProcess(agentProcess)

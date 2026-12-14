@@ -39,6 +39,7 @@ import com.tencent.devops.common.api.constant.LATEST_EXECUTE_TIME
 import com.tencent.devops.common.api.constant.LATEST_MODIFIER
 import com.tencent.devops.common.api.constant.LATEST_UPDATE_TIME
 import com.tencent.devops.common.api.constant.USAGE
+import com.tencent.devops.common.api.enums.AgentStatus
 import com.tencent.devops.common.api.exception.ErrorCodeException
 import com.tencent.devops.common.api.exception.PermissionForbiddenException
 import com.tencent.devops.common.api.pojo.Page
@@ -93,6 +94,7 @@ import com.tencent.devops.environment.pojo.thirdpartyagent.AgentBuildDetail
 import com.tencent.devops.environment.pojo.thirdpartyagent.create.AgentPropsSource
 import com.tencent.devops.environment.service.node.NodeActionFactory
 import com.tencent.devops.environment.service.slave.SlaveGatewayService
+import com.tencent.devops.environment.service.thirdpartyagent.v2.AgentV2Hooks
 import com.tencent.devops.environment.utils.AgentStatusUtils.getAgentStatus
 import com.tencent.devops.environment.utils.NodeStringIdUtils
 import com.tencent.devops.environment.utils.NodeUtils
@@ -102,6 +104,7 @@ import org.jooq.DSLContext
 import org.jooq.impl.DSL
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
@@ -125,7 +128,9 @@ class NodeService @Autowired constructor(
     private val nodeTagDao: NodeTagDao,
     private val nodeTagService: NodeTagService,
     private val authProjectApi: AuthProjectApi,
-    private val pipelineAuthServiceCode: PipelineAuthServiceCode
+    private val pipelineAuthServiceCode: PipelineAuthServiceCode,
+    @Lazy
+    private val agentV2Hooks: AgentV2Hooks
 ) {
     companion object {
         private val logger = LoggerFactory.getLogger(NodeService::class.java)
@@ -186,16 +191,26 @@ class NodeService @Autowired constructor(
         }
         NodeActionFactory.load(NodeActionFactory.Action.DELETE)?.action(existNodeList)
 
-        dslContext.transaction { configuration ->
+        val deletedAgents = dslContext.transactionResult { configuration ->
             val context = DSL.using(configuration)
+            // 通用删除也要撤销接单资格，WS 在线的机器不会再通过 V1 心跳发现节点被删。
+            val agents = thirdPartyAgentDao.getAgentsByNodeIds(context, existNodeIdList, projectId)
+                .filter { it.status != AgentStatus.DELETE.status }
+            if (agents.isNotEmpty()) {
+                thirdPartyAgentDao.batchUpdateStatus(
+                    context, projectId, agents.map { it.id }.toSet(), AgentStatus.DELETE
+                )
+            }
             nodeDao.batchDeleteNode(context, projectId, existNodeIdList)
             envNodeDao.deleteByNodeIds(context, projectId, existNodeIdList)
             existNodeIdList.forEach {
                 environmentPermissionService.deleteNode(projectId, it)
             }
             // 删除节点相关标签
-            nodeTagDao.deleteByNodes(dslContext, existNodeIdList)
+            nodeTagDao.deleteByNodes(context, existNodeIdList)
+            agents
         }
+        if (deletedAgents.isNotEmpty()) agentV2Hooks.onAgentsDeleted(deletedAgents)
     }
 
     @ActionAuditRecord(

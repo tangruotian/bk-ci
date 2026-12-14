@@ -49,6 +49,7 @@ import (
 	exitcode "github.com/TencentBlueKing/bk-ci/agent/src/pkg/exiterror"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/i18n"
 	ucommand "github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/command"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/process"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/systemutil"
 	"github.com/TencentBlueKing/bk-ci/agent/src/third_components"
 )
@@ -84,11 +85,14 @@ func doBuild(
 	}
 
 	pid := cmd.Process.Pid
+	// 兜底：以子进程实际值为准，若仍为负 nice / 负 oom_score_adj 则复位为 0。
+	isProcessGroup := cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid
+	process.ResetChildProcessPriority(pid, isProcessGroup)
 	GBuildManager.AddBuild(pid, buildInfo)
 	logs.Info(fmt.Sprintf("[%s]|Job#_%s|Build started, pid:%d ", buildInfo.BuildId, buildInfo.VmSeqId, pid))
 
 	// #5806 预先录入异常信息，在构建进程正常结束时清理掉。如果没清理掉，则说明进程非正常退出，可能被OS或人为杀死
-	errorMsgFile := getWorkerErrorMsgFile(buildInfo.BuildId, buildInfo.VmSeqId)
+	errorMsgFile := getWorkerErrorMsgFile(buildInfo.BuildId, localVMKey(buildInfo))
 	_ = fileutil.WriteString(errorMsgFile, i18n.Localize("BuilderProcessWasKilled", nil))
 	_ = systemutil.Chmod(errorMsgFile, os.ModePerm)
 
@@ -113,7 +117,7 @@ func doBuild(
 		err = cmd.Wait()
 	}
 	// #5806 从b-xxxx_build_msg.log 读取错误信息，此信息可由worker-agent.jar写入，用于当异常时能够将信息上报给服务器
-	msgFile := getWorkerErrorMsgFile(buildInfo.BuildId, buildInfo.VmSeqId)
+	msgFile := getWorkerErrorMsgFile(buildInfo.BuildId, localVMKey(buildInfo))
 	msg, _ := fileutil.GetString(msgFile)
 	if err != nil {
 		logs.Errorf("build[%s] pid[%d] finish, state=%v err=%v, msg=%s", buildInfo.BuildId, pid, cmd.ProcessState, err, msg)
@@ -149,14 +153,10 @@ func doBuild(
 func writeStartBuildAgentScript(buildInfo *api.ThirdPartyBuildInfo, tmpDir string) (string, error) {
 	logs.Info("write start build agent script to file")
 	// 套娃，多加一层脚本，使用exec新起进程，这样才会读取 .bash_profile
-	prepareScriptFile := fmt.Sprintf(
-		"%s/devops_agent_prepare_start_%s_%s_%s.sh",
-		systemutil.GetWorkDir(), buildInfo.ProjectId, buildInfo.BuildId, buildInfo.VmSeqId)
-	scriptFile := fmt.Sprintf(
-		"%s/devops_agent_start_%s_%s_%s.sh",
-		systemutil.GetWorkDir(), buildInfo.ProjectId, buildInfo.BuildId, buildInfo.VmSeqId)
+	prepareScriptFile := getUnixWorkerPrepareStartScriptFile(buildInfo.ProjectId, buildInfo.BuildId, localVMKey(buildInfo))
+	scriptFile := getUnixWorkerStartScriptFile(buildInfo.ProjectId, buildInfo.BuildId, localVMKey(buildInfo))
 
-	errorMsgFile := getWorkerErrorMsgFile(buildInfo.BuildId, buildInfo.VmSeqId)
+	errorMsgFile := getWorkerErrorMsgFile(buildInfo.BuildId, localVMKey(buildInfo))
 	buildInfo.ToDelTmpFiles = []string{
 		scriptFile, prepareScriptFile, errorMsgFile,
 	}
@@ -277,11 +277,12 @@ func StartProcessCmd(
 	}
 
 	logs.Info("cmd.Path: ", cmd.Path)
-	logs.Info("cmd.Args: ", cmd.Args)
+	logs.Debug("cmd argument count: ", len(cmd.Args))
 	logs.Info("cmd.workDir: ", cmd.Dir)
 	logs.Info("runUser: ", runUser)
 
-	err = cmd.Start()
+	// 以普通优先级启动构建进程，零竞态阻断其继承控制面的负 nice / 负 oom_score_adj。
+	err = process.StartCmd(cmd)
 	if err != nil {
 		return nil, err
 	}

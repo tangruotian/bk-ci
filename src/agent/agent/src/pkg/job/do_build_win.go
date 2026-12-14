@@ -80,7 +80,7 @@ func doBuild(
 
 	startCmd := third_components.GetJavaLatest()
 	agentLogPrefix := fmt.Sprintf("%s_%s_agent", buildInfo.BuildId, buildInfo.VmSeqId)
-	errorMsgFile := getWorkerErrorMsgFile(buildInfo.BuildId, buildInfo.VmSeqId)
+	errorMsgFile := getWorkerErrorMsgFile(buildInfo.BuildId, localVMKey(buildInfo))
 	args := []string{
 		"-Djava.io.tmpdir=" + tmpDir,
 		"-Ddevops.agent.error.file=" + errorMsgFile,
@@ -118,7 +118,7 @@ func doBuild(
 
 	err = cmd.Wait()
 	// #5806 从b-xxxx_build_msg.log 读取错误信息，此信息可由worker-agent.jar写入，用于当异常时能够将信息上报给服务器
-	msgFile := getWorkerErrorMsgFile(buildInfo.BuildId, buildInfo.VmSeqId)
+	msgFile := getWorkerErrorMsgFile(buildInfo.BuildId, localVMKey(buildInfo))
 	msg, _ := fileutil.GetString(msgFile)
 	if err != nil {
 		logs.Errorf("build[%s] pid[%d] finish, state=%v err=%v, msg=%s", buildInfo.BuildId, pid, cmd.ProcessState, err, msg)
@@ -151,7 +151,10 @@ func doBuild(
 	return nil
 }
 
-func StartProcessCmd(command string, args []string, workDir string, envMap map[string]string, runUser string) (*exec.Cmd, error) {
+func StartProcessCmd(
+	command string, args []string, workDir string,
+	envMap map[string]string, runUser string,
+) (*exec.Cmd, error) {
 	cmd := exec.Command(command)
 
 	// DEVOPS_AGENT_CLOSE_FD_INHERIT: optional fd isolation matching Windows' NoInheritHandles.
@@ -163,7 +166,7 @@ func StartProcessCmd(command string, args []string, workDir string, envMap map[s
 		sysProcAttr.NoInheritHandles = true
 	}
 	if envs.FetchEnvAndCheck(constant.DevopsAgentEnableNewConsole, "true") {
-		sysProcAttr.CreationFlags = constant.WinCommandNewConsole
+		sysProcAttr.CreationFlags |= constant.WinCommandNewConsole
 		logs.Info("DEVOPS_AGENT_ENABLE_NEW_CONSOLE enabled")
 	}
 	cmd.SysProcAttr = sysProcAttr
@@ -190,11 +193,13 @@ func StartProcessCmd(command string, args []string, workDir string, envMap map[s
 	}
 
 	logs.Info("cmd.Path: ", cmd.Path)
-	logs.Info("cmd.Args: ", cmd.Args)
+	logs.Debug("cmd argument count: ", len(cmd.Args))
 	logs.Info("cmd.workDir: ", cmd.Dir)
 	logs.Info("runUser: ", runUser)
 
-	err = cmd.Start()
+	// 控制面处于 ABOVE_NORMAL 时显式以 NORMAL_PRIORITY_CLASS 启动构建进程，
+	// 既保活控制面心跳，又避免干扰构建或游戏性能压测的正常调度。
+	err = process.StartCmd(cmd)
 	if err != nil {
 		return nil, err
 	}

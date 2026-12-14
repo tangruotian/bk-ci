@@ -48,7 +48,6 @@ Agent 的核心配置文件，使用 INI 格式（`key=value`），位于 Agent 
 | `devops.agent.request.timeout.sec` | HTTP 请求超时（秒） | 本地可配 | `5` |
 | `devops.agent.logs.keep.hours` | 日志文件保留时长（小时） | 本地可配 | `96`（4 天） |
 | `devops.agent.ignoreLocalIps` | 忽略的本地 IP（逗号分隔） | 本地可配 | `127.0.0.1` |
-| `devops.agent.collectorOn` | 是否启用主机指标采集 | 本地可配 | `true` |
 | `devops.language` | Agent 界面/CLI 语言 | 本地可配 | `zh_CN` |
 
 **说明：**

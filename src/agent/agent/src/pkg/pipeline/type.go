@@ -27,6 +27,15 @@
 
 package pipeline
 
+import "github.com/TencentBlueKing/bk-ci/agent/src/pkg/api"
+
+// RunPipeline 保留旧入口。V2 调用方可单独处理完工上报失败。
+func RunPipeline(data map[string]interface{}) {
+	RunPipelineWithReporter(data, func(resp *api.PipelineResponse) { _, _ = api.UpdatePipelineStatus(resp) })
+}
+
+type StatusReporter func(*api.PipelineResponse)
+
 var COMMAND = "COMMAND"
 
 var FILE = "FILE"

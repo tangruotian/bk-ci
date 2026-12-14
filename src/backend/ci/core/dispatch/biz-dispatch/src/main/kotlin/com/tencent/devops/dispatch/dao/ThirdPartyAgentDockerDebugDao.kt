@@ -73,16 +73,22 @@ class ThirdPartyAgentDockerDebugDao {
         id: Long,
         status: PipelineTaskStatus,
         errMsg: String?
-    ) {
+    ): Boolean {
         with(TDispatchThirdpartyAgentDockerDebug.T_DISPATCH_THIRDPARTY_AGENT_DOCKER_DEBUG) {
             val sql = dslContext.update(this)
             if (!errMsg.isNullOrBlank()) {
                 sql.set(ERR_MSG, errMsg)
             }
-            sql.set(STATUS, status.status)
+            val allowed = if (status == PipelineTaskStatus.RUNNING) {
+                STATUS.eq(PipelineTaskStatus.QUEUE.status)
+            } else {
+                STATUS.`in`(PipelineTaskStatus.QUEUE.status, PipelineTaskStatus.RUNNING.status)
+            }
+            return sql.set(STATUS, status.status)
                 .set(UPDATED_TIME, LocalDateTime.now())
                 .where(ID.eq(id))
-                .execute()
+                .and(allowed)
+                .execute() == 1
         }
     }
 
@@ -92,15 +98,16 @@ class ThirdPartyAgentDockerDebugDao {
         status: PipelineTaskStatus,
         debugUrl: String,
         errMsg: String?
-    ) {
+    ): Boolean {
         with(TDispatchThirdpartyAgentDockerDebug.T_DISPATCH_THIRDPARTY_AGENT_DOCKER_DEBUG) {
-            dslContext.update(this)
+            return dslContext.update(this)
                 .set(STATUS, status.status)
                 .set(UPDATED_TIME, LocalDateTime.now())
                 .set(DEBUG_URL, debugUrl)
                 .set(ERR_MSG, errMsg)
                 .where(ID.eq(id))
-                .execute()
+                .and(STATUS.eq(PipelineTaskStatus.RUNNING.status))
+                .execute() == 1
         }
     }
 

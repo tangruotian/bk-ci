@@ -17,17 +17,18 @@ import com.tencent.devops.dispatch.pojo.enums.PipelineTaskStatus
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyBuildDockerInfo
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyDockerDebugDoneInfo
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyDockerDebugInfo
+import com.tencent.devops.dispatch.service.v2.V2DockerService
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentDockerDebugDoLock
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentDockerDebugLock
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentUtils
 import com.tencent.devops.environment.api.ServiceNodeResource
 import com.tencent.devops.environment.api.thirdpartyagent.ServiceThirdPartyAgentResource
 import com.tencent.devops.model.dispatch.tables.records.TDispatchThirdpartyAgentBuildRecord
+import jakarta.ws.rs.NotFoundException
 import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
-import jakarta.ws.rs.NotFoundException
 
 @Service
 @Suppress("ComplexMethod", "NestedBlockDepth")
@@ -36,7 +37,8 @@ class ThirdPartyAgentDockerService @Autowired constructor(
     private val dslContext: DSLContext,
     private val redisOperation: RedisOperation,
     private val thirdPartyAgentDockerDebugDao: ThirdPartyAgentDockerDebugDao,
-    private val thirdPartyAgentBuildDao: ThirdPartyAgentBuildDao
+    private val thirdPartyAgentBuildDao: ThirdPartyAgentBuildDao,
+    private val v2DockerService: V2DockerService
 ) {
     fun startDockerDebug(
         projectId: String,
@@ -67,10 +69,7 @@ class ThirdPartyAgentDockerService @Autowired constructor(
             }
 
             if (agentResult.data!!.secretKey != secretKey) {
-                logger.warn(
-                    "The secretKey($secretKey) is not match the expect one(${agentResult.data!!.secretKey} " +
-                        "of project($projectId) and agent($agentId)"
-                )
+                logger.warn("Agent authentication failed for project={} agent={}", projectId, agentId)
                 throw NotFoundException("Fail to get the agent")
             }
 
@@ -90,12 +89,13 @@ class ThirdPartyAgentDockerService @Autowired constructor(
                 }
 
                 logger.info("Start the docker debug id(${debug.id}) of agent($agentId)")
-                thirdPartyAgentDockerDebugDao.updateStatusById(
+                val claimed = thirdPartyAgentDockerDebugDao.updateStatusById(
                     dslContext = dslContext,
                     id = debug.id,
                     status = PipelineTaskStatus.RUNNING,
                     errMsg = null
                 )
+                if (!claimed) return AgentResult(AgentStatus.IMPORT_OK, null)
 
                 // 第三方构建机docker启动获取镜像凭据
                 val dockerInfo = if (debug.dockerInfo == null) {
@@ -124,7 +124,7 @@ class ThirdPartyAgentDockerService @Autowired constructor(
                             credInfo = dockerInfo.credential!!
                         )
                     } catch (e: Exception) {
-                        logger.error("$projectId agent docker debug get ticket ${dockerInfo.credential} error", e)
+                        logger.error("$projectId agent docker debug get ticket error", e)
                         errMsg = e.message
                         Pair(null, null)
                     }
@@ -244,6 +244,7 @@ class ThirdPartyAgentDockerService @Autowired constructor(
         }
 
         val redisLock = ThirdPartyAgentDockerDebugDoLock(redisOperation, his.buildId, vmSeqId, userId)
+        var created = false
         val id = try {
             redisLock.lock()
             // 锁进来再次查询防止重复入
@@ -270,11 +271,15 @@ class ThirdPartyAgentDockerService @Autowired constructor(
                     userId = userId,
                     thirdPartyAgentWorkspace = his.workspace,
                     dockerInfo = his.dockerInfo
-                )
+                ).also { created = true }
             }
         } finally {
             redisLock.unlock()
         }
+
+        // 只有创建者直推。并发请求在锁内查到同一条记录时只等待结果。
+        if (!created) return loopWait(id)
+        v2DockerService.dispatchDebug(projectId, his.agentId, id)?.let { return it }
 
         // 轮训等待调试任务完成，倒计时 5 分钟如果任务还没结束就返回失败，防止阻塞后台线程
         return loopWait(id)
@@ -293,17 +298,19 @@ class ThirdPartyAgentDockerService @Autowired constructor(
             if (shutdownFlag <= 0) {
                 logger.error("get debug container url timeout 5m")
                 // 超时时将任务标记失败
-                thirdPartyAgentDockerDebugDao.updateStatusById(
+                val expired = thirdPartyAgentDockerDebugDao.updateStatusById(
                     dslContext = dslContext,
                     id = id,
                     status = PipelineTaskStatus.FAILURE,
                     errMsg = "get debug container url timeout 5m"
                 )
-                throw ErrorCodeException(
-                    errorCode = "${ErrorCodeEnum.DEBUG_CONTAINER_URL_ERROR.errorCode}",
-                    defaultMessage = "Get debug container url error.",
-                    params = arrayOf("timeout 5m")
-                )
+                if (expired) {
+                    throw ErrorCodeException(
+                        errorCode = "${ErrorCodeEnum.DEBUG_CONTAINER_URL_ERROR.errorCode}",
+                        defaultMessage = "Get debug container url error.",
+                        params = arrayOf("timeout 5m")
+                    )
+                }
             }
 
             val record = thirdPartyAgentDockerDebugDao.getDoneDebugById(dslContext, id) ?: continue

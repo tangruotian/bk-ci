@@ -39,6 +39,7 @@ import (
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/common/utils/fileutil"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/config"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/constant"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/upgrader"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/codesign"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/command"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/systemutil"
@@ -119,10 +120,8 @@ func runUninstallUpgrader(action string) error {
 	return nil
 }
 
-// runUpgrader 执行升级器
-func runUpgrader(action string) error {
-	logs.Info("agentUpgrade|start upgrader process")
-
+// prepareUpgrader 先完成候选进程自检，再开始替换任何组件。
+func prepareUpgrader() error {
 	scripPath := systemutil.GetUpgradeDir() + "/" + config.GetClientUpgraderFile()
 
 	if !systemutil.IsWindows() {
@@ -138,9 +137,12 @@ func runUpgrader(action string) error {
 		return errors.Wrap(err, "signature verify failed")
 	}
 
-	if action != config.ActionUninstall {
-		action = config.ActionUpgrade
-	}
+	return upgrader.VerifyAndBackupAgentBeforeSwap(config.GetClienAgentFile())
+}
+
+func runUpgrader() error {
+	scripPath := systemutil.GetUpgradeDir() + "/" + config.GetClientUpgraderFile()
+	action := config.ActionUpgrade
 	args := []string{"-action=" + action}
 
 	pid, err := command.StartProcess(scripPath, args, systemutil.GetWorkDir(), nil, "")
@@ -163,6 +165,11 @@ func DoUpgradeOperation(upItems *upgradeItems) error {
 		", docker init file changed: ", upItems.DockerInitFile,
 	)
 
+	if upItems.Agent {
+		if err := prepareUpgrader(); err != nil {
+			return err
+		}
+	}
 	if upItems.Jdk {
 		err := DoUpgradeJdk()
 		if err != nil {
@@ -189,16 +196,6 @@ func DoUpgradeOperation(upItems *upgradeItems) error {
 		logs.Info("agentUpgrade|worker not changed, skip agent upgrade")
 	}
 
-	if upItems.Agent {
-		logs.Info("agentUpgrade|agent changed, start upgrader")
-		err := runUpgrader(config.ActionUpgrade)
-		if err != nil {
-			return err
-		}
-	} else {
-		logs.Info("agentUpgrade|agent not changed, skip agent upgrade")
-	}
-
 	if upItems.DockerInitFile {
 		logs.Info("agentUpgrade|docker init file changed, replace docker init file")
 		_, err := fileutil.CopyFile(
@@ -218,6 +215,16 @@ func DoUpgradeOperation(upItems *upgradeItems) error {
 		logs.Info("agentUpgrade|replace docker init file done")
 	} else {
 		logs.Info("agentUpgrade|docker init file not changed, skip agent upgrade")
+	}
+
+	if upItems.Agent {
+		logs.Info("agentUpgrade|agent changed, start upgrader")
+		err := runUpgrader()
+		if err != nil {
+			return err
+		}
+	} else {
+		logs.Info("agentUpgrade|agent not changed, skip agent upgrade")
 	}
 
 	return nil

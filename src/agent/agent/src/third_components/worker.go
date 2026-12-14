@@ -37,14 +37,16 @@ func (w *WorkerType) GetVersion() string {
 
 // DetectWorkerVersion 检查worker版本
 func (w *WorkerType) DetectWorkerVersion() string {
-	return w.DetectWorkerVersionByDir(systemutil.GetWorkDir())
+	version := w.DetectWorkerVersionByDir(systemutil.GetWorkDir())
+	w.SetVersion(version)
+	return version
 }
 
-// DetectWorkerVersionByDir 检测指定目录下的Worker文件版本
+// DetectWorkerVersionByDir 也用于校验临时目录的候选包。只有完成替换后才更新对外上报的本机版本。
 func (w *WorkerType) DetectWorkerVersionByDir(workDir string) string {
 	jar := fmt.Sprintf("%s/%s", workDir, config.WorkAgentFile)
 	tmpDir, _ := systemutil.MkBuildTmpDir()
-	output, err := command.RunCommand(
+	output, err := command.RunVersionCommand(
 		GetJavaLatest(),
 		[]string{"-Djava.io.tmpdir=" + tmpDir, "-Xmx256m", "-cp", jar, "com.tencent.devops.agent.AgentVersionKt"},
 		workDir,
@@ -54,17 +56,13 @@ func (w *WorkerType) DetectWorkerVersionByDir(workDir string) string {
 	if err != nil {
 		w.logs.Errorf("detect worker version failed: %s, output: %s", err.Error(), string(output))
 		exitcode.CheckSignalWorkerError(err)
-		w.SetVersion("")
 		return ""
 	}
 
 	detectVersion := w.parseWorkerVersion(string(output))
 
-	// 更新下 worker 的版本信息
 	if detectVersion == "" {
 		w.logs.Warn("parseWorkerVersion null")
-	} else {
-		w.SetVersion(detectVersion)
 	}
 
 	return detectVersion

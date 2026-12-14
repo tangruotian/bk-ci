@@ -28,17 +28,54 @@
 package command
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"os/exec"
+	"time"
 
 	"github.com/pkg/errors"
 
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/common/logs"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/envs"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/process"
 )
 
 func RunCommand(command string, args []string, workDir string, envMap map[string]string) (output []byte, err error) {
-	cmd := exec.Command(command)
+	return runCommand(context.Background(), command, args, workDir, envMap, 0)
+}
+
+// RunVersionCommand 限制升级期间外部程序的探测时间。
+func RunVersionCommand(command string, args []string, workDir string, envMap map[string]string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return runCommand(ctx, command, args, workDir, envMap, 0)
+}
+
+// RunPipelineCommand 仅保留回执预算和一个溢出字节。多余输出继续消费，避免阻塞子进程。
+func RunPipelineCommand(command, workDir string) ([]byte, error) {
+	return runCommand(context.Background(), command, nil, workDir, nil, 60001)
+}
+
+type commandOutput struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (w *commandOutput) Write(data []byte) (int, error) {
+	n := len(data)
+	if w.limit > 0 {
+		data = data[:min(n, w.limit-w.buf.Len())]
+	}
+	_, err := w.buf.Write(data)
+	return n, err
+}
+
+func runCommand(ctx context.Context, command string, args []string, workDir string, envMap map[string]string, limit int) (output []byte, err error) {
+	cmd := exec.CommandContext(ctx, command)
+	if _, ok := ctx.Deadline(); ok {
+		cmd.WaitDelay = 2 * time.Second
+	}
 
 	if len(args) > 0 {
 		cmd.Args = append(cmd.Args, args...)
@@ -54,11 +91,24 @@ func RunCommand(command string, args []string, workDir string, envMap map[string
 	}
 
 	logs.Info("cmd.Path: ", cmd.Path)
-	logs.Info("cmd.Args: ", cmd.Args)
+	logs.Debug("cmd argument count: ", len(cmd.Args))
 	logs.Info("cmd.workDir: ", cmd.Dir)
 
-	outPut, err := cmd.CombinedOutput()
-	logs.Info("output: ", string(outPut))
+	// 等价于 cmd.CombinedOutput()，但经 process.StartCmd 以普通优先级启动，
+	// 避免 pipeline 脚本等业务命令继承控制面的高优先级 / OOM 保护。
+	outBuf := commandOutput{limit: limit}
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+	err = process.StartCmd(cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	outPut := outBuf.buf.Bytes()
+	// 业务输出可能包含凭据，不能复制到可远程读取的 Agent 日志。
+	logs.Infof("command finished, output bytes=%d, success=%t", len(outPut), err == nil)
 	if err != nil {
 		return outPut, err
 	}
@@ -66,7 +116,10 @@ func RunCommand(command string, args []string, workDir string, envMap map[string
 	return outPut, nil
 }
 
-func StartProcess(command string, args []string, workDir string, envMap map[string]string, runUser string) (int, error) {
+func StartProcess(
+	command string, args []string, workDir string,
+	envMap map[string]string, runUser string,
+) (int, error) {
 	cmd := exec.Command(command)
 
 	if len(args) > 0 {
@@ -90,11 +143,11 @@ func StartProcess(command string, args []string, workDir string, envMap map[stri
 	}
 
 	logs.Info("cmd.Path: ", cmd.Path)
-	logs.Info("cmd.Args: ", cmd.Args)
+	logs.Debug("cmd argument count: ", len(cmd.Args))
 	logs.Info("cmd.workDir: ", cmd.Dir)
 	logs.Info("runUser: ", runUser)
 
-	err = cmd.Start()
+	err = process.StartCmd(cmd)
 	if err != nil {
 		return -1, err
 	}

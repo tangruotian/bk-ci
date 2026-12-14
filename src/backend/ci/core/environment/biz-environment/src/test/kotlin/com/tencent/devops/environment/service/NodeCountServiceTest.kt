@@ -231,6 +231,7 @@ class NodeCountServiceTest {
         client = mockk(), dslContext = context, nodeDao = nodes, envDao = mockk(), envNodeDao = mockk(),
         thirdPartyAgentDao = mockk(), thirdPartyAgentActionDao = mockk(), slaveGatewayService = mockk(),
         environmentPermissionService = permissions, slaveGatewayDao = mockk(), nodeTagDao = mockk(),
-        nodeTagService = mockk(), authProjectApi = mockk(), pipelineAuthServiceCode = mockk()
+        nodeTagService = mockk(), authProjectApi = mockk(), pipelineAuthServiceCode = mockk(),
+        agentV2Hooks = mockk()
     )
 }

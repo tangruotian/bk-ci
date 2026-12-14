@@ -145,7 +145,6 @@ object AgentEnv {
                     if (secretKey.isNullOrBlank()) {
                         throw PropertyNotExistException("$AGENT_SECRET_KEY|$DOCKER_AGENT_SECRET_KEY", "Empty agent secret key")
                     }
-                    logger.info("Get the agent secret key($secretKey)")
                 }
             }
         }

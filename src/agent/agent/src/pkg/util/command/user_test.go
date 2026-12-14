@@ -174,3 +174,16 @@ func TestEnsureUserEnvs(t *testing.T) {
 		}
 	})
 }
+
+// 捕获上限不应使 stdout/stderr 写入端收到短写。
+func TestCommandOutputLimit(t *testing.T) {
+	w := commandOutput{limit: 5}
+	for _, part := range []string{"ab", "cdef", "g"} {
+		if n, err := w.Write([]byte(part)); n != len(part) || err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	if w.buf.String() != "abcde" {
+		t.Fatal(w.buf.String())
+	}
+}

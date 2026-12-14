@@ -635,6 +635,7 @@ class NodeDao {
             dslContext.update(this)
                 .set(NODE_STATUS, status.name)
                 .where(NODE_ID.`in`(ids))
+                .and(NODE_STATUS.ne(NodeStatus.DELETED.name))
                 .execute()
         }
     }
@@ -809,6 +810,15 @@ class NodeDao {
 
     fun saveNode(dslContext: DSLContext, nodeRecord: TNodeRecord) {
         dslContext.executeUpdate(nodeRecord)
+    }
+
+    fun saveActiveNode(dslContext: DSLContext, record: TNodeRecord) {
+        with(TNode.T_NODE) {
+            dslContext.update(this).set(record)
+                .where(NODE_ID.eq(record.nodeId))
+                .and(NODE_STATUS.ne(NodeStatus.DELETED.name))
+                .execute()
+        }
     }
 
     fun updateLastBuildTime(dslContext: DSLContext, pipelineId: String, nodeId: Long, time: LocalDateTime) {

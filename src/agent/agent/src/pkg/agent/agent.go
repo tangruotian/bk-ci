@@ -28,180 +28,193 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/thejerf/suture/v4"
+
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/api"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/ci"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/common/logs"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/components"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/config"
-	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/constant"
-	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/create"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/cron"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/diag"
 	exitcode "github.com/TencentBlueKing/bk-ci/agent/src/pkg/exiterror"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/i18n"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/imagedebug"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/job"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/kernel"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/mcp"
-	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/monitor"
-	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/pipeline"
-	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/upgrade"
-	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/transport"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/systemutil"
 	"github.com/TencentBlueKing/bk-ci/agent/src/third_components"
+	"github.com/TencentBlueKing/bk-ci/agentprotocol/tunnelv1"
 )
 
+// ProbeUpgrade 初始化与正式启动一致的能力，仅验证 WS 鉴权，不发注册帧。
+func ProbeUpgrade(workDir string) error {
+	registry := kernel.NewRegistry(runtime.GOOS)
+	dispatcher := kernel.NewDispatcher(registry, "")
+	defer dispatcher.Close()
+	adapter := ci.NewAdapter(registry, nil)
+	adapter.RegisterAll()
+	diag.RegisterAll(registry, workDir, diag.NewFlightRecorder(workDir))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return transport.NewClient(transport.Options{WorkDir: workDir}, registry, dispatcher, adapter).Probe(ctx)
+}
+
+// Run 为 V2 Agent 主入口（彻底移除 5s HTTP doAsk 轮询与启动循环阻塞）。
+// 每次进程启动使用本地基础配置，连上网关后获取当前配置。仅重连保留进程内任务。
 func Run(isDebug bool) {
 	config.Init(isDebug)
 	if err := third_components.Init(); err != nil {
 		logs.WithError(err).Error("init third_components error")
 		systemutil.ExitProcess(1)
 	}
-
-	// 初始化国际化
 	i18n.InitAgentI18n()
+	imagedebug.Init()
 
-	// 启动 agent，需要等到上报启动成功才能继续
-	_, err := job.AgentStartup()
-	if err != nil {
-		logs.WithError(err).Error("agent startup failed")
-		for {
-			_, err = job.AgentStartup()
-			if err == nil {
-				break
-			} else {
-				logs.WithError(err).Error("agent startup failed")
-				time.Sleep(5 * time.Second)
-			}
-		}
-	}
+	workDir := systemutil.GetWorkDir()
+	collector := components.Start(workDir)
+	systemutil.RegisterExitHook(collector.Stop)
+	defer collector.Stop()
 
-	// 数据采集。每个 monitor input 独立运行且不重入；单项卡住时只跳过
-	// 该项的后续采集，不影响主链路（心跳/构建）和其他采集项。
-	safeGo("monitor", monitor.Collect)
-
-	// 定期清理
 	go cron.CleanJob()
 	go cron.CleanDebugContainer()
 
-	initModules()
+	registry := kernel.NewRegistry(runtime.GOOS)
+	dispatcher := kernel.NewDispatcher(registry, workDir)
+	defer func() { _ = dispatcher.Close() }()
 
-	// 首次检查并启动 MCP Server（如果通过环境变量启用）
-	// MCP 使用 Streamable HTTP 在 127.0.0.1 监听，端口号持久化到 .agent.properties
-	// 后续通过心跳环境变量变化动态启停
+	ciAdapter := ci.NewAdapter(registry, collector)
+	ciAdapter.RegisterAll()
+
+	recorder := diag.NewFlightRecorder(workDir)
+	diag.RegisterAll(registry, workDir, recorder)
+
+	mcp.BindKernel(registry, dispatcher)
 	mcp.SyncState()
 
-	for {
-		doAsk()
-		config.LoadAgentIp()
-		time.Sleep(5 * time.Second)
+	trClient := transport.NewClient(transport.Options{
+		WorkDir: workDir,
+	}, registry, dispatcher, ciAdapter)
+
+	wireInfraHooks(trClient, recorder)
+	ciAdapter.OnUpgradeFinished = trClient.TriggerMetricsReport
+
+	sup := suture.New("bk-ci-agent-v2", suture.Spec{
+		EventHook: func(ev suture.Event) {
+			logs.Infof("[supervisor] %s", ev.String())
+		},
+	})
+	sup.Add(recorder)
+	sup.Add(trClient)
+	sup.Add(&ipRefreshService{interval: 30 * time.Second})
+
+	if err := sup.Serve(context.Background()); err != nil {
+		logs.WithError(err).Warn("agent v2 supervisor exited")
 	}
 }
 
-// 初始化一些模块的初始值
-func initModules() {
-	imagedebug.Init()
-}
-
-var (
-	checkMutexOnce sync.Once
-)
-
-func doAsk() {
-	// Ask请求
-	exiterror := exitcode.GetAndResetExitError()
-	enable := genAskEnable()
-	heart, upgrad := genHeartInfoAndUpgrade(enable.Upgrade, exiterror)
-	result, err := api.Ask(&api.AskInfo{
-		Enable:  enable,
-		Heart:   heart,
-		Upgrade: upgrad,
+// wireInfraHooks 将当前 Agent 的构建和退出故障交给同一个快照服务。
+func wireInfraHooks(trClient *transport.Client, recorder *diag.FlightRecorder) {
+	job.SetBuildCountHook(func() {
+		trClient.TriggerMetricsReport()
 	})
 
-	// 每次发送完请求都判断下是否存在退出报错
-	doneRequestExitError := exitcode.GetAndResetExitError()
-	if doneRequestExitError != nil {
-		if exiterror != nil {
-			logs.Errorf("ExitError|%s|%s", exiterror.ErrorEnum, exiterror.Message)
-		}
-		exitcode.Exit(doneRequestExitError)
-	}
-	if exiterror != nil {
-		exitcode.Exit(exiterror)
-	}
-
-	if err != nil {
-		logs.WithErrorNoStack(err).Error("ask request failed")
-		return
-	}
-	if result.IsNotOk() {
-		logs.Error("ask request result failed: ", result.Message)
-		return
-	}
-	if result.AgentStatus != config.AgentStatusImportOk {
-		logs.Errorf("agent status [%s] not ok", result.AgentStatus)
-		if result.IsAgentDelete() {
-			logs.Warn("agent has deleted, uninstall")
-			upgrade.UninstallAgent()
+	job.SetInfraFailureHook(func(isDocker bool, info *api.ThirdPartyBuildWithStatus) {
+		if info == nil {
 			return
 		}
-		return
-	}
-
-	resp := new(api.AskResp)
-	err = util.ParseJsonToData(result.Data, &resp)
-	if err != nil {
-		logs.WithErrorNoStack(err).Error("parse ask resp failed")
-		return
-	}
-
-	// 目前仅支持windows机器
-	if systemutil.IsWindows() && resp.Heart.CreateMod != nil {
-		checkMutexOnce.Do(func() {
-			create.UpdateCreateModFlag(*resp.Heart.CreateMod)
-			if create.CheckCreateMod() {
-				if !create.CheckOnlyProcess(create.AgentProcess) {
-					logs.Error("create mod not only process, exit")
-					systemutil.ExitProcess(constant.DaemonExitCode)
-				}
+		kind := diag.EventWorkerStartFailed
+		if isDocker {
+			kind = diag.EventDockerStartFailed
+		}
+		errCode := ""
+		errMsg := info.Message
+		if info.Error != nil {
+			errCode = strconv.Itoa(int(info.Error.ErrorCode))
+			if info.Error.ErrorMessage != "" {
+				errMsg = info.Error.ErrorMessage
 			}
+		}
+		recorder.Record(diag.InfraEvent{
+			Kind:      kind,
+			BuildID:   info.BuildId,
+			VmSeqID:   info.VmSeqId,
+			ErrorCode: errCode,
+			Message:   errMsg,
 		})
-	}
+		body, _ := json.Marshal(map[string]any{
+			"buildId":   info.BuildId,
+			"vmSeqId":   info.VmSeqId,
+			"isDocker":  isDocker,
+			"errorCode": errCode,
+			"message":   diag.StateReportMessage(errMsg),
+		})
+		_ = trClient.SendEvent(tunnelv1.MethodSysStateReport, tunnelv1.StateReportPayload{
+			OccurredUnixMs: time.Now().UnixMilli(),
+			IdempotencyKey: fmt.Sprintf("bfail-%s-%s-%d", info.BuildId, info.VmSeqId, time.Now().Unix()),
+			EventType:      "build_start_failed",
+			AgentVersion:   config.AgentVersion,
+			Body:           body,
+		})
+	})
 
-	// 执行各类任务
-	doAgentJob(enable, resp)
+	var exitOnce sync.Once
+	exitcode.SetExitErrorHook(func(enum exitcode.ExitErrorEnum, msg string) {
+		recorder.Record(diag.InfraEvent{
+			Kind:      diag.EventExitError,
+			ErrorCode: string(enum),
+			Message:   msg,
+		})
+		body, _ := json.Marshal(map[string]any{
+			"errorEnum": enum,
+			"message":   diag.StateReportMessage(msg),
+		})
+		_ = trClient.SendEvent(tunnelv1.MethodSysStateReport, tunnelv1.StateReportPayload{
+			OccurredUnixMs: time.Now().UnixMilli(),
+			IdempotencyKey: fmt.Sprintf("exit-%s-%d", enum, time.Now().Unix()),
+			EventType:      "exit_error",
+			AgentVersion:   config.AgentVersion,
+			Body:           body,
+		})
+		// 仅响应原有本地故障和显式配置的 HTTP 超时阈值。隧道断线只进行重连。
+		exitOnce.Do(func() {
+			go func() {
+				for {
+					time.Sleep(time.Second)
+					job.BuildTotalManager.Lock.Lock()
+					if !job.CheckRunningJob() && !job.BuildTotalManager.Upgrading.Load() {
+						exitcode.Exit(exitcode.PeekExitError())
+					}
+					job.BuildTotalManager.Lock.Unlock()
+				}
+			}()
+		})
+	})
 }
 
-func doAgentJob(enable api.AskEnable, resp *api.AskResp) {
-	if resp.Heart != nil {
-		safeGo("agentHeartbeat", func() { agentHeartbeat(resp.Heart) })
-	}
-
-	hasBuild := (enable.Build != api.NoneBuildType) && (resp.Build != nil)
-	if hasBuild {
-		safeGo("DoBuild", func() { job.DoBuild(resp.Build) })
-	}
-
-	if enable.Upgrade && resp.Upgrade != nil {
-		safeGo("AgentUpgrade", func() { upgrade.AgentUpgrade(resp.Upgrade, hasBuild) })
-	}
-
-	if enable.Pipeline && resp.Pipeline != nil {
-		safeGo("RunPipeline", func() { pipeline.RunPipeline(resp.Pipeline) })
-	}
-
-	if enable.DockerDebug && resp.Debug != nil {
-		safeGo("DoImageDebug", func() { imagedebug.DoImageDebug(resp.Debug) })
-	}
+type ipRefreshService struct {
+	interval time.Duration
 }
 
-// safeGo 在独立 goroutine 中执行 fn，捕获 panic 防止崩溃整个进程
-func safeGo(name string, fn func()) {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logs.Errorf("goroutine [%s] panic recovered: %v", name, r)
-			}
-		}()
-		fn()
-	}()
+func (s *ipRefreshService) Serve(ctx context.Context) error {
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			config.LoadAgentIp()
+		}
+	}
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/constant"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/envs"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/process"
 )
 
 type LogFunc func(format string, args ...interface{})
@@ -220,8 +221,10 @@ func (r *Runner) run(ctx context.Context, stdin []byte, args ...string) (string,
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
-	var err error
-	err = cmd.Run()
+	err := process.StartCmd(cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
 	stdout := stdoutBuf.String()
 	stderr := stderrBuf.String()
 	if strings.TrimSpace(stdout) != "" {

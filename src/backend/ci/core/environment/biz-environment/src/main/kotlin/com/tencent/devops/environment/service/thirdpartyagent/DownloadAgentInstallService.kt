@@ -39,6 +39,7 @@ import com.tencent.devops.environment.constant.EnvironmentMessageCode
 import com.tencent.devops.environment.dao.thirdpartyagent.ThirdPartyAgentDao
 import com.tencent.devops.environment.pojo.thirdpartyagent.TPAInstallType
 import com.tencent.devops.environment.service.AgentUrlService
+import com.tencent.devops.environment.service.thirdpartyagent.v2.V2CollectorManifestService
 import com.tencent.devops.environment.utils.FileMD5CacheUtils.getFileMD5
 import com.tencent.devops.model.environment.tables.records.TEnvironmentThirdpartyAgentRecord
 import jakarta.ws.rs.NotFoundException
@@ -71,14 +72,12 @@ class DownloadAgentInstallService @Autowired constructor(
     private val thirdPartyAgentDao: ThirdPartyAgentDao,
     private val agentUrlService: AgentUrlService,
     private val profile: Profile,
-    private val commonConfig: CommonConfig
+    private val commonConfig: CommonConfig,
+    private val collectorManifestService: V2CollectorManifestService
 ) {
 
     @Value("\${environment.agent-package}")
     private val agentPackage = ""
-
-    @Value("\${environment.agentCollectorOn:false}")
-    private val agentCollectorOn = ""
 
     @Value("\${environment.certFilePath:#{null}}")
     private val certFilePath: String? = null
@@ -146,6 +145,11 @@ class DownloadAgentInstallService @Autowired constructor(
         val goDaemonFile = getGoFile(record.os, "devopsDaemon", arch)
         val goAgentFile = getGoFile(record.os, "devopsAgent", arch)
         val goUpgraderFile = getGoFile(record.os, "upgrader", arch)
+        // 采集器可选：agent-package/upgrade 下没有时不影响出包，Agent 启动后按网关清单地址下载
+        val goCollectorFile = findGoFile(record.os, "devopsCollector", arch)
+        if (goCollectorFile == null) {
+            logger.info("devopsCollector for ${record.os} $arch not found in agent package, skip")
+        }
         val packageFiles = getAgentPackageFiles(record.os)
         val scriptFiles = getGoAgentScriptFiles(record)
         val propertyFile = getPropertyFile(record)
@@ -162,20 +166,23 @@ class DownloadAgentInstallService @Autowired constructor(
                 val certFile = File(certFilePath)
                 if (certFile.exists() && certFile.isFile) {
                     zipOut.putArchiveEntry(ZipArchiveEntry(certFile, CERT_FILE_NAME))
-                    IOUtils.copy(FileInputStream(certFile), zipOut)
+                    FileInputStream(certFile).use { input -> IOUtils.copy(input, zipOut) }
                     zipOut.closeArchiveEntry()
                 }
             }
 
             (packageFiles?.let { jarFiles.plus(packageFiles) } ?: jarFiles).forEach {
                 zipOut.putArchiveEntry(ZipArchiveEntry(it, it.name))
-                IOUtils.copy(FileInputStream(it), zipOut)
+                FileInputStream(it).use { input -> IOUtils.copy(input, zipOut) }
                 zipOut.closeArchiveEntry()
             }
 
             zipBinaryFile(os = record.os, goAgentFile = goAgentFile, fileName = "devopsAgent", zipOut = zipOut)
             zipBinaryFile(os = record.os, goAgentFile = goDaemonFile, fileName = "devopsDaemon", zipOut = zipOut)
             zipBinaryFile(os = record.os, goAgentFile = goUpgraderFile, fileName = "tmp/upgrader", zipOut = zipOut)
+            goCollectorFile?.let {
+                zipBinaryFile(os = record.os, goAgentFile = it, fileName = "devopsCollector", zipOut = zipOut)
+            }
 
             scriptFiles.forEach { (name, content) ->
                 val entry = ZipArchiveEntry(name)
@@ -216,7 +223,7 @@ class DownloadAgentInstallService @Autowired constructor(
         val devopsAgentEntry = ZipArchiveEntry(goAgentFile, finalFilename)
         devopsAgentEntry.unixMode = AGENT_FILE_MODE
         zipOut.putArchiveEntry(devopsAgentEntry)
-        IOUtils.copy(FileInputStream(goAgentFile), zipOut)
+        FileInputStream(goAgentFile).use { input -> IOUtils.copy(input, zipOut) }
         zipOut.closeArchiveEntry()
     }
 
@@ -254,6 +261,11 @@ class DownloadAgentInstallService @Autowired constructor(
     }
 
     private fun getGoFile(os: String, fileName: String, arch: AgentArchType?): File {
+        return findGoFile(os, fileName, arch) ?: throw NotFoundException("go $fileName file not exists")
+    }
+
+    /** 与 devopsAgent 相同的命名规则查找 agent-package/upgrade 下的二进制，不存在返回 null。 */
+    private fun findGoFile(os: String, fileName: String, arch: AgentArchType?): File? {
         val archStr = if (arch == null) {
             ""
         } else {
@@ -265,10 +277,7 @@ class DownloadAgentInstallService @Autowired constructor(
             else -> "upgrade/${fileName}_linux$archStr"
         }
         val daemonFile = File(agentPackage, daemonFileName)
-        if (!daemonFile.exists()) {
-            throw NotFoundException("go $fileName file not exists")
-        }
-        return daemonFile
+        return daemonFile.takeIf { it.exists() }
     }
 
     private fun getGoAgentScriptFiles(
@@ -345,7 +354,7 @@ class DownloadAgentInstallService @Autowired constructor(
             "gateWay" to gateWay,
             "fileGateway" to fileGateway,
             "landun.env" to profile.getEnv().name,
-            "agentCollectorOn" to agentCollectorOn,
+            "agentCollectorManifestUrl" to collectorManifestService.getCollectorManifestUrl(gateWay).orEmpty(),
             "language" to commonConfig.devopsDefaultLocaleLanguage,
             "enableCheckFiles" to enableCheckFiles.toString(),
             "serviceUsername" to (loginName ?: ""),
@@ -405,7 +414,7 @@ class DownloadAgentInstallService @Autowired constructor(
                 val certFile = File(certFilePath)
                 if (certFile.exists() && certFile.isFile) {
                     zipOut.putArchiveEntry(ZipArchiveEntry(certFile, CERT_FILE_NAME))
-                    IOUtils.copy(FileInputStream(certFile), zipOut)
+                    FileInputStream(certFile).use { input -> IOUtils.copy(input, zipOut) }
                     zipOut.closeArchiveEntry()
                 }
             }

@@ -8,7 +8,6 @@ bkCiProcessEventConcurrent: 10
 bkCiLogsDir: /data/logs
 bkCiHome: /data/bkee/ci
 bkCiGatewayDnsAddr: local=on
-bkCiEnvironmentAgentCollectorOn: false
 bkHttpSchema: http
 bkCiHost: devops.example.com
 bkCiPublicUrl: devops.example.com

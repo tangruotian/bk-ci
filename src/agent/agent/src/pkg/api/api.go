@@ -29,12 +29,10 @@ package api
 
 import (
 	"fmt"
-	"reflect"
 	"strconv"
 
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/config"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/httputil"
-	"github.com/TencentBlueKing/bk-ci/agent/src/third_components"
 )
 
 func buildUrl(url string) string {
@@ -44,7 +42,7 @@ func buildUrl(url string) string {
 func FinishUpgrade(success bool) (*httputil.AgentResult, error) {
 	url := buildUrl("/ms/dispatch/api/buildAgent/agent/thirdPartyAgent/upgrade?success=" + strconv.FormatBool(success))
 	return httputil.NewHttpClient().Delete(url).
-		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute(nil).IntoAgentResult()
+		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute().IntoAgentResult()
 }
 
 func DownloadUpgradeFile(serverFile string, saveFile string) (fileMd5 string, err error) {
@@ -57,31 +55,16 @@ func DownloadAgentInstallScript(saveFile string) error {
 	return httputil.DownloadAgentInstallScript(url, config.GAgentConfig.GetAuthHeaderMap(), saveFile)
 }
 
-func AgentStartup() (*httputil.DevopsResult, error) {
-	url := buildUrl("/ms/environment/api/buildAgent/agent/thirdPartyAgent/startup")
-
-	startInfo := &ThirdPartyAgentStartInfo{
-		HostName:      config.GAgentEnv.HostName,
-		HostIp:        config.GAgentEnv.GetAgentIp(),
-		DetectOs:      config.GAgentEnv.OsName,
-		MasterVersion: config.AgentVersion,
-		SlaveVersion:  third_components.Worker.GetVersion(),
-	}
-
-	return httputil.NewHttpClient().Post(url).Body(startInfo, false).
-		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute(nil).IntoDevopsResult()
-}
-
 func WorkerBuildFinish(buildInfo *ThirdPartyBuildWithStatus) (*httputil.DevopsResult, error) {
 	url := buildUrl("/ms/dispatch/api/buildAgent/agent/thirdPartyAgent/workerBuildFinish")
-	return httputil.NewHttpClient().Post(url).Body(buildInfo, false).
-		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute(nil).IntoDevopsResult()
+	return httputil.NewHttpClient().Post(url).Body(buildInfo).
+		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute().IntoDevopsResult()
 }
 
 func UpdatePipelineStatus(response *PipelineResponse) (*httputil.DevopsResult, error) {
 	url := buildUrl("/ms/environment/api/buildAgent/agent/thirdPartyAgent/agents/pipelines")
-	return httputil.NewHttpClient().Put(url).Body(response, false).
-		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute(nil).IntoDevopsResult()
+	return httputil.NewHttpClient().Put(url).Body(response).
+		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute().IntoDevopsResult()
 }
 
 func FinishDockerDebug(
@@ -99,8 +82,8 @@ func FinishDockerDebug(
 		Success:    success,
 		Error:      error,
 	}
-	return httputil.NewHttpClient().Post(url).Body(body, false).
-		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute(nil).IntoDevopsResult()
+	return httputil.NewHttpClient().Post(url).Body(body).
+		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute().IntoDevopsResult()
 }
 
 func FetchDockerDebugStatus(debugId int64) (*httputil.DevopsResult, error) {
@@ -108,7 +91,7 @@ func FetchDockerDebugStatus(debugId int64) (*httputil.DevopsResult, error) {
 		fmt.Sprintf("/ms/dispatch/api/buildAgent/agent/thirdPartyAgent/docker/debug/status?debugId=%d", debugId),
 	)
 	return httputil.NewHttpClient().Get(url).
-		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute(nil).IntoDevopsResult()
+		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute().IntoDevopsResult()
 }
 
 // AuthHeaderDevopsBuildId log需要的buildId的header
@@ -122,7 +105,7 @@ func AddLogLine(buildId string, message *LogMessage, vmSeqId string) (*httputil.
 	headers := config.GAgentConfig.GetAuthHeaderMap()
 	headers[AuthHeaderDevopsBuildId] = buildId
 	headers[AuthHeaderDevopsVmSeqId] = vmSeqId
-	return httputil.NewHttpClient().Post(url).Body(message, false).SetHeaders(headers).Execute(nil).IntoDevopsResult()
+	return httputil.NewHttpClient().Post(url).Body(message).SetHeaders(headers).Execute().IntoDevopsResult()
 }
 
 func AddLogRedLine(buildId string, message *LogMessage, vmSeqId string) (*httputil.DevopsResult, error) {
@@ -130,7 +113,7 @@ func AddLogRedLine(buildId string, message *LogMessage, vmSeqId string) (*httput
 	headers := config.GAgentConfig.GetAuthHeaderMap()
 	headers[AuthHeaderDevopsBuildId] = buildId
 	headers[AuthHeaderDevopsVmSeqId] = vmSeqId
-	return httputil.NewHttpClient().Post(url).Body(message, false).SetHeaders(headers).Execute(nil).IntoDevopsResult()
+	return httputil.NewHttpClient().Post(url).Body(message).SetHeaders(headers).Execute().IntoDevopsResult()
 }
 
 func AddLogYellowLine(buildId string, message *LogMessage, vmSeqId string) (*httputil.DevopsResult, error) {
@@ -138,7 +121,7 @@ func AddLogYellowLine(buildId string, message *LogMessage, vmSeqId string) (*htt
 	headers := config.GAgentConfig.GetAuthHeaderMap()
 	headers[AuthHeaderDevopsBuildId] = buildId
 	headers[AuthHeaderDevopsVmSeqId] = vmSeqId
-	return httputil.NewHttpClient().Post(url).Body(message, false).SetHeaders(headers).Execute(nil).IntoDevopsResult()
+	return httputil.NewHttpClient().Post(url).Body(message).SetHeaders(headers).Execute().IntoDevopsResult()
 }
 
 func logEndpoint(color string) string {
@@ -150,33 +133,4 @@ func logEndpoint(color string) string {
 	default:
 		return "/ms/log/api/build/logs"
 	}
-}
-
-// 针对Ask请求做日志特殊处理，优化打印重复日志过多影响排查的问题
-
-var askRequest = struct {
-	Body *AskInfo
-	Resp *httputil.IgnoreDupLogResp
-}{
-	&AskInfo{},
-	&httputil.IgnoreDupLogResp{},
-}
-
-func Ask(info *AskInfo) (*httputil.AgentResult, error) {
-	url := buildUrl("/ms/dispatch/api/buildAgent/agent/thirdPartyAgent/ask")
-
-	bodyEq := reflect.DeepEqual(info, askRequest.Body)
-
-	resp := httputil.NewHttpClient().Post(url).Body(info, bodyEq).
-		SetHeaders(config.GAgentConfig.GetAuthHeaderMap()).Execute(askRequest.Resp)
-
-	if !bodyEq {
-		askRequest.Body = info
-	}
-	if !resp.IgnoreDupLog {
-		askRequest.Resp.Status = resp.Status
-		askRequest.Resp.Resp = string(resp.Body)
-	}
-
-	return resp.IntoAgentResult()
 }
