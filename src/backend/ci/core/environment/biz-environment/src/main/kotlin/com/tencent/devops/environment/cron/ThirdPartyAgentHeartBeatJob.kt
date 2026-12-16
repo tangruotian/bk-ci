@@ -43,11 +43,13 @@ import com.tencent.devops.environment.dao.thirdpartyagent.ThirdPartyAgentDao
 import com.tencent.devops.environment.pojo.enums.NodeStatus
 import com.tencent.devops.environment.service.NodeWebsocketService
 import com.tencent.devops.environment.service.thirdpartyagent.ThirdPartAgentService
+import com.tencent.devops.environment.service.thirdpartyagent.v2.AgentV2Hooks
 import com.tencent.devops.environment.utils.ThirdPartyAgentHeartbeatUtils
 import org.jooq.DSLContext
 import org.jooq.impl.DSL
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.context.annotation.Lazy
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import java.time.LocalDateTime
@@ -64,7 +66,9 @@ class ThirdPartyAgentHeartBeatJob @Autowired constructor(
     private val redisOperation: RedisOperation,
     private val webSocketDispatcher: WebSocketDispatcher,
     private val nodeWebsocketService: NodeWebsocketService,
-    private val thirdPartAgentService: ThirdPartAgentService
+    private val thirdPartAgentService: ThirdPartAgentService,
+    @Lazy
+    private val agentV2Hooks: AgentV2Hooks
 ) {
 
     @Scheduled(initialDelay = 5000, fixedDelay = 10000)
@@ -99,7 +103,8 @@ class ThirdPartyAgentHeartBeatJob @Autowired constructor(
             dslContext = dslContext,
             status = setOf(AgentStatus.IMPORT_OK),
             startId = vo.id,
-            agentType = null
+            agentType = null,
+            excludeV2 = agentV2Hooks.excludeV2FromHeartbeat()
         )
         records.ifEmpty {
             vo.finish = true
@@ -155,7 +160,8 @@ class ThirdPartyAgentHeartBeatJob @Autowired constructor(
             dslContext = dslContext,
             status = setOf(AgentStatus.UN_IMPORT_OK),
             startId = vo.id,
-            agentType = null
+            agentType = null,
+            excludeV2 = agentV2Hooks.excludeV2FromHeartbeat()
         )
         records.ifEmpty {
             vo.finish = true // 没有数据完成任务

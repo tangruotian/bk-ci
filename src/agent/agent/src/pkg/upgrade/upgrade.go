@@ -29,6 +29,8 @@ package upgrade
 
 import (
 	"os"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -52,77 +54,103 @@ var DockerFileMd5 struct {
 }
 
 // 升级分为两个阶段，下载和升级，每个阶段都可能存在不升级的情况，这里用一个对象保证生命周期统一
-type upgradeItems struct {
-	Agent          bool
-	Worker         bool
-	Jdk            bool
-	DockerInitFile bool
-}
+type upgradeItems api.UpgradeItem
 
 func (u *upgradeItems) NoChange() bool {
 	return !u.Agent && !u.Worker && !u.Jdk && !u.DockerInitFile
 }
 
-// AgentUpgrade 升级主逻辑
-func AgentUpgrade(upgradeItem *api.UpgradeItem, hasBuild bool) {
-	// #5806 #5172 升级失败，保证重置回状态，防止一直处于升级状态
-	ack := false
+var versionsMu sync.Mutex
+
+// CurrentVersions 注册、状态和升级使用同一份本机版本信息。序列化 Docker 摘要缓存更新。
+func CurrentVersions() api.UpgradeInfo {
+	versionsMu.Lock()
+	defer versionsMu.Unlock()
+	v := api.UpgradeInfo{GoAgentVersion: config.AgentVersion}
+	if third_components.Worker != nil {
+		if _, err := os.Stat(config.BuildAgentJarPath()); !os.IsNotExist(err) {
+			v.WorkerVersion = third_components.Worker.GetVersion()
+		}
+	}
+	if config.GAgentConfig == nil {
+		return v
+	}
+	if third_components.Jdk != nil {
+		_ = third_components.Jdk.Jdk17.SyncJdkVersion()
+		v.JdkVersion = third_components.Jdk.Jdk17.GetVersion()
+	}
+	_ = SyncDockerInitFileMd5()
+	v.DockerInitFileInfo = api.DockerInitFileInfo{FileMd5: DockerFileMd5.Md5, NeedUpgrade: DockerFileMd5.NeedUpgrade}
+	return v
+}
+
+// 只核对本次要更新的组件，其他组件发生变化不影响升级。
+func stale(item api.UpgradeItem, expected, current api.UpgradeInfo) bool {
+	return item.Agent && expected.GoAgentVersion != current.GoAgentVersion ||
+		item.Worker && expected.WorkerVersion != current.WorkerVersion ||
+		item.Jdk && !slices.Equal(expected.JdkVersion, current.JdkVersion) ||
+		item.DockerInitFile && expected.DockerInitFileInfo != current.DockerInitFileInfo
+}
+
+// TryStartUpgrade 与构建接单共用互斥锁，确认占用后才返回 ACCEPTED。
+// 沿用原下载、替换和完工流程，无需 Agent 轮询升级。
+func TryStartUpgrade(item api.UpgradeItem, expected *api.UpgradeInfo, report func()) string {
+	items := upgradeItems(item)
+	if items.NoChange() {
+		return "NO_CHANGE"
+	}
+	if config.IsDebug || !job.BuildTotalManager.Lock.TryLock() {
+		return "BUSY_BUILDING"
+	}
+	started := false
+	defer func() {
+		if !started {
+			job.BuildTotalManager.Lock.Unlock()
+		}
+	}()
+	if job.CheckRunningJob() || job.BuildTotalManager.Upgrading.Load() {
+		return "BUSY_BUILDING"
+	}
+	if expected != nil && stale(item, *expected, CurrentVersions()) {
+		if report != nil {
+			report()
+		}
+		return "STALE_VERSION"
+	}
+	job.BuildTotalManager.Upgrading.Store(true)
+	started = true
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logs.Errorf("upgrade panic: %v", r)
+			}
+		}()
+		defer func() {
+			job.BuildTotalManager.Upgrading.Store(false)
+			job.BuildTotalManager.Lock.Unlock()
+			if report != nil {
+				report()
+			}
+		}()
+		runUpgrade(&items)
+	}()
+	return "ACCEPTED"
+}
+
+// runUpgrade 只处理已取得升级锁的任务。下载失败和本地已是目标版本的回执不同。
+func runUpgrade(upItems *upgradeItems) {
 	success := false
 	defer func() {
-		if ack {
-			_, _ = api.FinishUpgrade(success)
-			logs.Info("agentUpgrade|report upgrade finish: ", success)
-		}
+		_, _ = api.FinishUpgrade(success)
+		logs.Info("agentUpgrade|report upgrade finish: ", success)
 	}()
-
-	upItems := &upgradeItems{
-		Agent:          upgradeItem.Agent,
-		Worker:         upgradeItem.Worker,
-		Jdk:            upgradeItem.Jdk,
-		DockerInitFile: upgradeItem.DockerInitFile,
-	}
-
-	if upItems.NoChange() {
-		return
-	} else {
-		// 如果同时还领取了构建任务那么这次的升级取消
-		if hasBuild {
-			ack = true
-			logs.Info("agentUpgrade|has build, skip")
-			return
-		}
-	}
-
-	ack = true
-
-	// 进入升级逻辑时防止agent接构建任务，同时确保无任何构建任务在进行
-	// 放到下载文件前，这样就不会因为有长时间构建任务重复下载文件
-	// 使用 trylock 防止有频繁的任务时长时间阻塞住
-	if !job.BuildTotalManager.Lock.TryLock() {
-		return
-	}
-	defer func() {
-		job.BuildTotalManager.Upgrading.Store(false)
-		job.BuildTotalManager.Lock.Unlock()
-	}()
-	if job.CheckRunningJob() {
-		logs.Infof(
-			"agentUpgrade|agent has upgrade item, but has job running prejob: %s job: %s dockerJob: %s so skip.",
-			job.GBuildManager.GetPreInstancesStr(),
-			job.GBuildManager.GetInstanceStr(),
-			job.GBuildDockerManager.GetInstanceStr(),
-		)
-		return
-	}
-
-	job.BuildTotalManager.Upgrading.Store(true)
 
 	// 下载升级文件
 	logs.Infof("agentUpgrade|download upgrade files start %+v", upItems)
-	downloadUpgradeFiles(upItems)
+	downloaded := downloadUpgradeFiles(upItems)
 	if upItems.NoChange() {
-		logs.Info("agentUpgrade|all files already up-to-date, nothing to replace")
-		success = true
+		logs.Infof("agentUpgrade|nothing to replace, downloaded=%v", downloaded)
+		success = downloaded
 		return
 	}
 
@@ -132,12 +160,12 @@ func AgentUpgrade(upgradeItem *api.UpgradeItem, hasBuild bool) {
 	if err != nil {
 		logs.WithError(err).Error("agentUpgrade|do upgrade operation failed")
 	} else {
-		success = true
+		success = downloaded
 	}
 }
 
 func SyncDockerInitFileMd5() error {
-	if !config.GAgentConfig.EnableDockerBuild {
+	if !config.Snapshot().EnableDockerBuild {
 		DockerFileMd5.NeedUpgrade = false
 		return nil
 	}
@@ -180,36 +208,44 @@ func SyncDockerInitFileMd5() error {
 	return nil
 }
 
-// downloadUpgradeFiles 下载升级文件
-func downloadUpgradeFiles(item *upgradeItems) {
+// downloadUpgradeFiles 保留成功下载的组件，部分下载失败仍执行其余替换，但整次升级报告失败。
+func downloadUpgradeFiles(item *upgradeItems) bool {
 	workDir := systemutil.GetWorkDir()
 	upgradeDir := systemutil.GetUpgradeDir()
-	_ = os.MkdirAll(upgradeDir, os.ModePerm)
-
+	if err := os.MkdirAll(upgradeDir, os.ModePerm); err != nil {
+		logs.WithError(err).Error("create upgrade dir failed")
+		*item = upgradeItems{}
+		return false
+	}
+	ok := true
 	if item.Agent {
-		item.Agent = downloadUpgradeAgent(workDir, upgradeDir)
+		changed, err := downloadUpgradeAgent(workDir, upgradeDir)
+		item.Agent = changed
+		ok = err == nil
 	}
-
 	if item.Worker {
-		item.Worker = downloadUpgradeWorker(workDir, upgradeDir)
+		changed, err := downloadUpgradeWorker(workDir, upgradeDir)
+		item.Worker = changed
+		ok = ok && err == nil
 	}
-
 	if item.Jdk {
 		item.Jdk = downloadUpgradeJdk(upgradeDir)
+		ok = ok && item.Jdk
 	}
-
 	if item.DockerInitFile {
 		item.DockerInitFile = downloadUpgradeDockerInit(upgradeDir)
+		ok = ok && item.DockerInitFile
 	}
+	return ok
 }
 
-func downloadUpgradeAgent(workDir, upgradeDir string) (agentChanged bool) {
+func downloadUpgradeAgent(workDir, upgradeDir string) (bool, error) {
 	// #4686 devopsDaemon 暂时不考虑单独的替换升级，windows 无法自动升级，仅当devopsAgent有变化时升级。
 	logs.Info("agentUpgrade|download upgrader start")
 	_, err := download.DownloadUpgradeFile(upgradeDir)
 	if err != nil {
 		logs.WithError(err).Error("agentUpgrade|download upgrader failed")
-		return false
+		return false, err
 	}
 	logs.Info("agentUpgrade|download upgrader done")
 
@@ -217,7 +253,7 @@ func downloadUpgradeAgent(workDir, upgradeDir string) (agentChanged bool) {
 	newDaemonMd5, err := download.DownloadDaemonFile(upgradeDir)
 	if err != nil {
 		logs.WithError(err).Error("agentUpgrade|download daemon failed")
-		return false
+		return false, err
 	}
 	logs.Info("agentUpgrade|download daemon done")
 
@@ -225,19 +261,19 @@ func downloadUpgradeAgent(workDir, upgradeDir string) (agentChanged bool) {
 	newAgentMd5, err := download.DownloadAgentFile(upgradeDir)
 	if err != nil {
 		logs.Error("agentUpgrade|download agent failed", err)
-		return false
+		return false, err
 	}
 	logs.Info("agentUpgrade|download agent done")
 
 	daemonMd5, err := fileutil.GetFileMd5(workDir + "/" + config.GetClientDaemonFile())
 	if err != nil {
 		logs.Error("agentUpgrade|check daemon md5 failed", err)
-		return false
+		return false, err
 	}
 	agentMd5, err := fileutil.GetFileMd5(workDir + "/" + config.GetClienAgentFile())
 	if err != nil {
 		logs.Error("agentUpgrade|check agent md5 failed", err)
-		return false
+		return false, err
 	}
 
 	logs.Info("agentUpgrade|newDaemonMd5=" + newDaemonMd5 + ",daemonMd5=" + daemonMd5)
@@ -245,38 +281,34 @@ func downloadUpgradeAgent(workDir, upgradeDir string) (agentChanged bool) {
 
 	// #5806 增强检测版本，防止下载出错的情况下，意外被替换
 	agentVersion := config.DetectAgentVersionByDir(systemutil.GetUpgradeDir())
-	agentChanged = false
-	if len(agentVersion) > 0 {
-		agentChanged = agentMd5 != newAgentMd5
+	if agentVersion == "" {
+		return false, errors.New("invalid candidate agent version")
 	}
-
-	return agentChanged
+	return agentMd5 != newAgentMd5, nil
 }
 
-func downloadUpgradeWorker(workDir, upgradeDir string) (workAgentChanged bool) {
+func downloadUpgradeWorker(workDir, upgradeDir string) (bool, error) {
 	logs.Info("agentUpgrade|download worker start")
 	newWorkerMd5, err := api.DownloadUpgradeFile("jar/"+config.WorkAgentFile, upgradeDir+"/"+config.WorkAgentFile)
 	if err != nil {
 		logs.Error("agentUpgrade|download worker failed", err)
-		return false
+		return false, err
 	}
 	logs.Info("agentUpgrade|download worker done")
 
 	workerMd5, err := fileutil.GetFileMd5(workDir + "/" + config.WorkAgentFile)
 	if err != nil {
 		logs.Error("agentUpgrade|check worker md5 failed", err)
-		return false
+		return false, err
 	}
 
 	logs.Info("agentUpgrade|newWorkerMd5=" + newWorkerMd5 + ",workerMd5=" + workerMd5)
 
 	workerVersion := third_components.Worker.DetectWorkerVersionByDir(systemutil.GetUpgradeDir())
-	workAgentChanged = false
-	if len(workerVersion) > 0 {
-		workAgentChanged = workerMd5 != newWorkerMd5
+	if workerVersion == "" {
+		return false, errors.New("invalid candidate worker version")
 	}
-
-	return workAgentChanged
+	return workerMd5 != newWorkerMd5, nil
 }
 
 func downloadUpgradeJdk(upgradeDir string) (jdkChanged bool) {

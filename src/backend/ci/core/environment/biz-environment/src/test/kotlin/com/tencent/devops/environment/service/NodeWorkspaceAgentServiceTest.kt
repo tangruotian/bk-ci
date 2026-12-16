@@ -46,7 +46,8 @@ class NodeWorkspaceAgentServiceTest {
         nodeTagService = mockk(),
         authProjectApi = mockk(),
         pipelineAuthServiceCode = mockk(),
-        nodeAgentRuntimeService = mockk()
+        nodeAgentRuntimeService = mockk(),
+        agentV2Hooks = mockk()
     )
 
     @ParameterizedTest

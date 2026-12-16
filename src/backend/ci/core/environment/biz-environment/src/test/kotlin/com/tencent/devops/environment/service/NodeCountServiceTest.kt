@@ -101,7 +101,8 @@ class NodeCountServiceTest {
             thirdPartyAgentDao = agents, thirdPartyAgentActionDao = mockk(), slaveGatewayService = mockk(),
             environmentPermissionService = permissions, slaveGatewayDao = mockk(), nodeTagDao = mockk(),
             nodeTagService = mockk(), authProjectApi = mockk(), pipelineAuthServiceCode = mockk(),
-            nodeAgentRuntimeService = runtime
+            nodeAgentRuntimeService = runtime,
+            agentV2Hooks = mockk()
         )
         val record = com.tencent.devops.model.environment.tables.records.TNodeRecord().apply {
             nodeId = 1L
@@ -146,7 +147,8 @@ class NodeCountServiceTest {
             thirdPartyAgentDao = agents, thirdPartyAgentActionDao = mockk(), slaveGatewayService = mockk(),
             environmentPermissionService = permissions, slaveGatewayDao = mockk(), nodeTagDao = mockk(),
             nodeTagService = mockk(), authProjectApi = mockk(), pipelineAuthServiceCode = mockk(),
-            nodeAgentRuntimeService = runtime
+            nodeAgentRuntimeService = runtime,
+            agentV2Hooks = mockk()
         )
         every { permitted(AuthResourceType.ENVIRONMENT_ENV_NODE) } returns setOf(1L)
         every {
@@ -197,7 +199,8 @@ class NodeCountServiceTest {
             thirdPartyAgentDao = agents, thirdPartyAgentActionDao = mockk(), slaveGatewayService = mockk(),
             environmentPermissionService = permissions, slaveGatewayDao = mockk(), nodeTagDao = mockk(),
             nodeTagService = mockk(), authProjectApi = mockk(), pipelineAuthServiceCode = mockk(),
-            nodeAgentRuntimeService = runtime
+            nodeAgentRuntimeService = runtime,
+            agentV2Hooks = mockk()
         )
         every { permitted(AuthResourceType.ENVIRONMENT_ENV_NODE) } returns setOf(1L, 2L)
         every {
@@ -507,6 +510,7 @@ class NodeCountServiceTest {
         thirdPartyAgentDao = agents, thirdPartyAgentActionDao = mockk(), slaveGatewayService = mockk(),
         environmentPermissionService = permissions, slaveGatewayDao = mockk(), nodeTagDao = mockk(),
         nodeTagService = mockk(), authProjectApi = mockk(), pipelineAuthServiceCode = mockk(),
-        nodeAgentRuntimeService = mockk(relaxed = true)
+        nodeAgentRuntimeService = mockk(relaxed = true),
+        agentV2Hooks = mockk()
     )
 }

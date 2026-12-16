@@ -49,6 +49,24 @@ secret:
     artifact:
       autoGenerate: true
 
+# Agent V2 网关和两个后台服务随同一个 release 部署。
+agentV2:
+  enabled: false
+  replicas: 2
+  image:
+    registry: __image_registry__
+    repository: agent-gateway
+    tag: ""
+    pullPolicy: IfNotPresent
+  metricsIntervalSec: 60
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
 # 镜像配置
 gatewayImage:
   registry: __image_registry__

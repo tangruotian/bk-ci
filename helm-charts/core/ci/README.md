@@ -27,6 +27,22 @@ $ helm install bkci .
 
 上述命令将使用默认配置在Kubernetes集群中部署bkci, 并输出访问指引。
 
+## Agent V2（可选）
+
+默认关闭。启用后，同一 release 会部署 Agent Gateway，并向 Environment、Dispatch 分别注入自己的调用凭据。网关镜像需单独构建并推送到可用的镜像仓库。
+
+```yaml
+agentV2:
+  enabled: true
+  image:
+    repository: agent-gateway
+    tag: "your-gateway-version"
+```
+
+网关复用 Chart 的 Redis 和 RabbitMQ 配置。内置服务需显式配置共享密码 `redis.auth.password` 和 `rabbitmq.auth.password`。使用外部服务时复用 `externalRedis` 和 `externalRabbitmq`，网关使用首个 RabbitMQ 地址。
+
+Helm 首次启用时生成网关专属凭据，升级通过 `lookup` 复用。请使用连接集群的 `helm upgrade` 发布，离线渲染无法获取已有凭据。卸载时保留 runtime Secret。开启 `config.bkCiJwtEnable` 时，另用一份 Secret 只读挂载 `config.bkCiJwtRsaPrivateKey`。
+
 ## 卸载Chart
 使用以下命令卸载`bkci`:
 
@@ -286,7 +302,6 @@ HPA设置
 | `bkCiDockerRegistryUser`  | Docker仓库用户 | `""` |
 | `bkCiDockerUrl`  | Docker的web入口 | `""` |
 | `bkCiDocsUrl`  | 文档地址 | `https://docs.bkci.net/` |
-| `bkCiEnvironmentAgentCollectorOn`  | 第三方构建机状态上报 | `true` |
 | `bkCiEsClusterName`  | ES的集群名 | `devops` |
 | `bkCiFqdn`  | CI的其他域名,空格分隔 | `""` |
 | `bkCiFqdnCert`  | BKCI站点的HTTPS证书存储位置 | `""` |

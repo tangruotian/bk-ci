@@ -209,6 +209,28 @@ class DispatchUnlockCleanupTest {
     fun normalDispatchPostsOnlyAfterAllLocksRelease() = successfulScreen(false)
 
     @Test
+    fun sharedAgentsCheckUpgradeInOwnerProjectOnly() {
+        val shared = agent.copy(projectId = "consumer", ownerProjectId = "owner")
+        every { builds.isThirdPartyAgentUpgrading("owner", "agent") } returns true
+        assertFalse(single.doAgentInQueue(data, shared, null))
+        assertEquals(TryAgentResult.REJECTED, single.tryAgentWithRule(data, shared, 1L, NodeRule.IDLE, true))
+        verify(exactly = 2) { builds.isThirdPartyAgentUpgrading("owner", "agent") }
+        verify(exactly = 0) { builds.isThirdPartyAgentUpgrading("consumer", "agent") }
+        verify(exactly = 0) { agents.queueBuild(any(), any(), any(), any()) }
+
+        every { builds.isThirdPartyAgentUpgrading("owner", "agent") } returns false
+        assertTrue(single.doAgentInQueue(data, shared, null))
+    }
+
+    @Test
+    fun legacyAgentChecksUpgradeInBuildProject() {
+        every { builds.isThirdPartyAgentUpgrading("consumer", "agent") } returns true
+        assertFalse(single.doAgentInQueue(data, agent, null))
+        assertFalse(single.doAgentInQueue(data, agent.copy(ownerProjectId = "consumer"), null))
+        verify(exactly = 2) { builds.isThirdPartyAgentUpgrading("consumer", "agent") }
+    }
+
+    @Test
     fun directAgentUnlockFailureStillPosts() {
         failedKeys.add(agentKey)
         assertTrue(single.doAgentInQueue(data, agent, null))

@@ -17,7 +17,8 @@
 -- SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 -- 获取服务名称
 local service_name = ngx.var.service
-if config.service_name ~= nil and config.service_name ~= "" then
+-- 单体模式只合并后台服务，Agent Gateway 仍由独立进程提供。
+if service_name ~= "agent-gateway" and config.service_name ~= nil and config.service_name ~= "" then
     service_name = config.service_name
 end
 

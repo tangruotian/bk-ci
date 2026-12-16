@@ -1,13 +1,18 @@
 package upgrade
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/api"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/common/logs"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/config"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/envs"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/job"
 )
 
 func init() {
@@ -203,4 +208,75 @@ func TestSyncDockerInitFileMd5_CacheInvalidated(t *testing.T) {
 	if secondMd5 == firstMd5 {
 		t.Errorf("cache invalidated: Md5 should change after file content change, both = %q", firstMd5)
 	}
+}
+
+// 构建占锁优先，过时的升级指令只触发状态上报，不下载也不占用后续构建槽位。
+func TestPushUpgradeBusyAndStale(t *testing.T) {
+	item := api.UpgradeItem{Agent: true}
+	expected := &api.UpgradeInfo{GoAgentVersion: "outdated"}
+	job.BuildTotalManager.Lock.Lock()
+	status := TryStartUpgrade(item, expected, nil)
+	job.BuildTotalManager.Lock.Unlock()
+	if status != "BUSY_BUILDING" {
+		t.Fatal(status)
+	}
+	reported := false
+	if status := TryStartUpgrade(item, expected, func() { reported = true }); status != "STALE_VERSION" || !reported {
+		t.Fatal(status, reported)
+	}
+	if job.BuildTotalManager.Upgrading.Load() || !job.BuildTotalManager.Lock.TryLock() {
+		t.Fatal("upgrade leaked lock")
+	}
+	job.BuildTotalManager.Lock.Unlock()
+}
+
+// 只升级 JDK 或 Docker 文件时也应拦截已过期的指令。
+func TestOnlySelectedComponentsMatter(t *testing.T) {
+	v := api.UpgradeInfo{GoAgentVersion: "a", WorkerVersion: "w", JdkVersion: []string{"17"}, DockerInitFileInfo: api.DockerInitFileInfo{FileMd5: "new"}}
+	old := v
+	old.JdkVersion = nil
+	old.DockerInitFileInfo.FileMd5 = "old"
+	if stale(api.UpgradeItem{Worker: true, Agent: true}, old, v) || !stale(api.UpgradeItem{Jdk: true}, old, v) || !stale(api.UpgradeItem{DockerInitFile: true}, old, v) {
+		t.Fatal("component filter")
+	}
+}
+
+// 升级接受后即使下载失败，也要向原接口报失败并释放互斥锁，不能误报已是最新。
+func TestDownloadFailureReleasesUpgrade(t *testing.T) {
+	t.Chdir(t.TempDir())
+	oldCfg, oldEnv := config.GAgentConfig, envs.GApiEnvVars
+	defer func() { config.GAgentConfig = oldCfg; envs.GApiEnvVars = oldEnv }()
+	envs.Init()
+	finish := make(chan string, 1)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "DELETE" {
+			finish <- r.URL.Query().Get("success")
+			_, _ = w.Write([]byte(`{"status":0}`))
+			return
+		}
+		http.Error(w, "not available", 503)
+	}))
+	defer s.Close()
+	config.GAgentConfig = &config.AgentConfig{Gateway: s.URL, TimeoutSec: 2}
+	done := make(chan struct{})
+	if status := TryStartUpgrade(api.UpgradeItem{Worker: true}, nil, func() { close(done) }); status != "ACCEPTED" {
+		t.Fatal(status)
+	}
+	select {
+	case <-done:
+	case <-time.After(12 * time.Second):
+		t.Fatal("upgrade did not finish")
+	}
+	select {
+	case success := <-finish:
+		if success != "false" {
+			t.Fatal("reported success", success)
+		}
+	default:
+		t.Fatal("missing finish callback")
+	}
+	if job.BuildTotalManager.Upgrading.Load() || !job.BuildTotalManager.Lock.TryLock() {
+		t.Fatal("upgrade lock leaked")
+	}
+	job.BuildTotalManager.Lock.Unlock()
 }

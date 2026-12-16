@@ -608,3 +608,25 @@ func TestStatusValueHasIssue(t *testing.T) {
 		})
 	}
 }
+
+func TestReinstallOfflineGrace(t *testing.T) {
+	var elapsed int
+	wait := func(n int) { elapsed += n }
+	err := retryAfterAgentStop(wait, func() error {
+		if elapsed < 70 {
+			return errAgentStillRunning
+		}
+		return nil
+	})
+	if err != nil || elapsed != 70 {
+		t.Fatal(elapsed, err)
+	}
+	elapsed = 0
+	if err := retryAfterAgentStop(wait, func() error { return os.ErrPermission }); err != os.ErrPermission || elapsed != 60 {
+		t.Fatal(elapsed, err)
+	}
+	elapsed = 0
+	if err := retryAfterAgentStop(wait, func() error { return errAgentStillRunning }); err != errAgentStillRunning || elapsed != 90 {
+		t.Fatal(elapsed, err)
+	}
+}

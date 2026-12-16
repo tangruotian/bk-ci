@@ -193,7 +193,9 @@ class TPASingleQueueService @Autowired constructor(
         agent: ThirdPartyAgent,
         envId: Long?
     ): Boolean {
-        if (thirdPartyAgentBuildRedisUtils.isThirdPartyAgentUpgrading(data.projectId, agent.agentId)) {
+        // 升级由机器所属项目发起。旧版 Environment 未返回归属时保留原查询方式。
+        val owner = agent.ownerProjectId?.takeIf { it.isNotBlank() } ?: data.projectId
+        if (thirdPartyAgentBuildRedisUtils.isThirdPartyAgentUpgrading(owner, agent.agentId)) {
             commonUtil.logWarnI18n(
                 data, ErrorCodeEnum.BUILD_MACHINE_UPGRADE_IN_PROGRESS.errorCode.toString(),
                 suffixMsg = " - ${agent.hostname}/${agent.ip}"

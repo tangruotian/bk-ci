@@ -142,6 +142,15 @@ spec:
             - name: http
               containerPort: 80
           env:
+            {{- if and $root.Values.agentV2.enabled $agentPackage }}
+            - name: AGENT_V2_GATEWAY_URL
+              value: "http://{{ include "bkci.agentGateway.service" $root }}"
+            - name: AGENT_V2_GATEWAY_{{ upper $name }}_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bkci.names.fullname" $root }}-agent-gateway-runtime
+                  key: AGW_{{ upper $name }}_TOKEN
+            {{- end }}
             - name: MS_NAME
               value: {{ $name }}
             - name: NAMESPACE

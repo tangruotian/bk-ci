@@ -29,9 +29,11 @@ package httputil
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/pkg/errors"
 
@@ -76,7 +78,7 @@ func (r *HttpResult) IntoDevopsResult() (*DevopsResult, error) {
 	result := new(DevopsResult)
 	err := json.Unmarshal(r.Body, result)
 	if nil != err {
-		logs.Errorf("parse devops result %s status %d error: %s", r.Body, r.Status, err.Error())
+		logs.Errorf("parse devops result status %d error: %s", r.Status, err.Error())
 		return nil, errors.New("parse result error")
 	} else {
 		return result, nil
@@ -91,8 +93,8 @@ func (r *HttpResult) IntoAgentResult() (*AgentResult, error) {
 	result := new(AgentResult)
 	err := json.Unmarshal(r.Body, result)
 	if nil != err {
-		logs.Errorf("parse agent result %s status %d error: %s", r.Body, r.Status, err.Error())
-		return nil, errors.New("parse result error")
+		logs.Errorf("parse agent result status %d error: %s", r.Status, err.Error())
+		return nil, fmt.Errorf("parse result error (http status %d): %w", r.Status, err)
 	} else {
 		return result, nil
 	}
@@ -108,7 +110,10 @@ func DownloadAgentInstallScript(url string, headers map[string]string, filepath 
 		req.Header.Set(k, v)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	// 复用已初始化的证书、动态代理和连接池，仅限制本次文件下载总时长。
+	download := *client()
+	download.Timeout = 10 * time.Minute
+	resp, err := download.Do(req)
 	defer func() {
 		if resp != nil && resp.Body != nil {
 			resp.Body.Close()
@@ -120,8 +125,7 @@ func DownloadAgentInstallScript(url string, headers map[string]string, filepath 
 	}
 
 	if !(resp.StatusCode >= 200 && resp.StatusCode < 300) {
-		body, _ := io.ReadAll(resp.Body)
-		logs.Error("download agent install script failed, status: " + resp.Status + ", responseBody: " + string(body))
+		logs.Error("download agent install script failed, status: " + resp.Status)
 		return errors.New("download agent install script failed")
 	}
 
@@ -153,7 +157,10 @@ func DownloadUpgradeFile(url string, headers map[string]string, filepath string)
 		req.Header.Set(k, v)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	// 复用已初始化的证书、动态代理和连接池，仅限制本次文件下载总时长。
+	download := *client()
+	download.Timeout = 10 * time.Minute
+	resp, err := download.Do(req)
 	defer func() {
 		if resp != nil && resp.Body != nil {
 			resp.Body.Close()
@@ -172,8 +179,7 @@ func DownloadUpgradeFile(url string, headers map[string]string, filepath string)
 			logs.Infof("download upgrade file %s not modified", filepath)
 			return oldFileMd5, nil
 		}
-		body, _ := io.ReadAll(resp.Body)
-		logs.Error("download upgrade file failed, status: " + resp.Status + ", responseBody: " + string(body))
+		logs.Error("download upgrade file failed, status: " + resp.Status)
 		return "", errors.New("download upgrade file failed")
 	}
 

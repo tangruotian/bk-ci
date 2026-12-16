@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"time"
 
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/util/process"
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
 )
@@ -229,7 +230,12 @@ func (m *manager) startExec(ws io.ReadWriter, conf *WebSocketConfig) error {
 
 	cmd := exec.Command(m.runner.Binary(), args...)
 
-	f, err := pty.Start(cmd)
+	var f *os.File
+	err = process.StartWithNormalPriority(cmd, func() error {
+		var startErr error
+		f, startErr = pty.Start(cmd)
+		return startErr
+	})
 	if err != nil {
 		return err
 	}

@@ -293,7 +293,8 @@ class AgentFeaturesMysqlTest {
             thirdPartyAgentActionDao = mockk(), slaveGatewayService = mockk(),
             environmentPermissionService = mockk(relaxed = true), slaveGatewayDao = mockk(), nodeTagDao = mockk(),
             nodeTagService = mockk(), authProjectApi = mockk(), pipelineAuthServiceCode = mockk(),
-            nodeAgentRuntimeService = runtimeService
+            nodeAgentRuntimeService = runtimeService,
+            agentV2Hooks = mockk()
         )
         for (id in listOf(1L, 2L, 1L)) {
             assertTrue(nodes.transferNode("test", project, target, HashUtil.encodeLongId(id), checkPermission = false))

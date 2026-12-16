@@ -39,6 +39,7 @@ import (
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/api"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/common/logs"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/config"
+	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/dockercli"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/i18n"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/job_docker"
 	"github.com/TencentBlueKing/bk-ci/agent/src/pkg/upgrade/download"
@@ -86,6 +87,7 @@ func (b *buildDockerManager) AddBuild(buildId string, info *api.ThirdPartyDocker
 
 func (b *buildDockerManager) RemoveBuild(buildId string) {
 	b.instances.Delete(buildId)
+	notifyBuildCountChanged()
 }
 
 var GBuildDockerManager *buildDockerManager
@@ -98,55 +100,92 @@ const (
 	entryPointCmd = "/data/init.sh"
 )
 
-func runDockerBuild(buildInfo *api.ThirdPartyBuildInfo) {
-	// 第一次使用docker构建机后，则直接开启docker构建机相关逻辑
-	if !config.GAgentConfig.EnableDockerBuild {
+var dockerInitMu sync.Mutex
+
+// runDockerBuild 在完工上报后将启动阶段传给 V2。V1 仍只依赖原完工接口。
+func runDockerBuild(buildInfo *api.ThirdPartyBuildInfo) (startAttempted bool) {
+	result := prepareDockerInit(buildInfo)
+	if result == nil {
+		result, startAttempted = doDockerJob(buildInfo)
+	}
+	// 容器清理完成后先释放并发槽，再通知后台派发下一单。
+	GBuildDockerManager.RemoveBuild(BuildKey(buildInfo))
+	dockerBuildFinish(result)
+	return startAttempted
+}
+
+func downloadDockerInit() error {
+	dir, err := os.MkdirTemp(systemutil.GetWorkDir(), ".docker-init-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if _, err = download.DownloadDockerInitFile(dir); err != nil {
+		return err
+	}
+	return os.Rename(filepath.Join(dir, config.DockerInitFile), config.GetDockerInitFilePath())
+}
+
+func prepareDockerInit(buildInfo *api.ThirdPartyBuildInfo) *api.ThirdPartyBuildWithStatus {
+	dockerInitMu.Lock()
+	defer dockerInitMu.Unlock()
+	config.RuntimeMu.Lock()
+	first := !config.GAgentConfig.EnableDockerBuild
+	if first {
 		config.GAgentConfig.EnableDockerBuild = true
-		go config.GAgentConfig.SaveConfig()
+	}
+	config.RuntimeMu.Unlock()
+	if first {
+		if err := config.GAgentConfig.SaveConfig(); err != nil {
+			logs.WithError(err).Warn("save Docker build flag failed")
+		}
 	}
 
-	// 兼容旧数据，对于没有docker文件的需要重新下载，防止重复下载所以放到主流程做
 	if _, err := os.Stat(config.GetDockerInitFilePath()); err != nil {
 		if os.IsNotExist(err) {
-			_, err = download.DownloadDockerInitFile(systemutil.GetWorkDir())
+			err = downloadDockerInit()
 			if err != nil {
-				GBuildDockerManager.RemoveBuild(buildInfo.BuildId)
-				dockerBuildFinish(buildInfo.ToFinish(false, i18n.Localize("DownloadDockerInitScriptError", map[string]interface{}{"err": err}), api.DockerRunShInitErrorEnum))
-				return
+				return buildInfo.ToFinish(
+					false,
+					i18n.Localize("DownloadDockerInitScriptError", map[string]interface{}{"err": err}),
+					api.DockerRunShInitErrorEnum,
+				)
 			}
 		} else {
-			GBuildDockerManager.RemoveBuild(buildInfo.BuildId)
-			dockerBuildFinish(buildInfo.ToFinish(false, i18n.Localize("StatDockerInitScriptError", map[string]interface{}{"err": err}), api.DockerRunShStatErrorEnum))
-			return
+			return buildInfo.ToFinish(
+				false,
+				i18n.Localize("StatDockerInitScriptError", map[string]interface{}{"err": err}),
+				api.DockerRunShStatErrorEnum,
+			)
 		}
 	}
 
 	// 每次执行前都校验并修改一次dockerfile权限，防止用户修改或者升级丢失权限
 	if err := systemutil.Chmod(config.GetDockerInitFilePath(), os.ModePerm); err != nil {
-		GBuildDockerManager.RemoveBuild(buildInfo.BuildId)
-		dockerBuildFinish(buildInfo.ToFinish(false, i18n.Localize("CheckDockerInitScriptAuthError", map[string]interface{}{"err": err}), api.DockerChmodInitshErrorEnum))
-		return
+		return buildInfo.ToFinish(
+			false,
+			i18n.Localize("CheckDockerInitScriptAuthError", map[string]interface{}{"err": err}),
+			api.DockerChmodInitshErrorEnum,
+		)
 	}
 
-	doDockerJob(buildInfo)
+	return nil
 }
 
 const longLogTag = "toolong"
 
-// doDockerJob 使用docker启动构建
-func doDockerJob(buildInfo *api.ThirdPartyBuildInfo) {
-	defer func() {
-		// 各种情况退出时减运行任务数量
-		GBuildDockerManager.RemoveBuild(buildInfo.BuildId)
-	}()
-
-	workDir := systemutil.GetWorkDir()
-
+// doDockerJob 同时返回是否调用过 StartContainer，启动请求报错时也可能已经运行。
+func doDockerJob(buildInfo *api.ThirdPartyBuildInfo) (result *api.ThirdPartyBuildWithStatus, startAttempted bool) {
 	dockerBuildInfo := buildInfo.DockerBuildInfo
 	if dockerBuildInfo.Credential.ErrMsg != "" {
 		logs.Error("DOCKER_JOB|get docker cred error ", dockerBuildInfo.Credential.ErrMsg)
-		dockerBuildFinish(buildInfo.ToFinish(false, i18n.Localize("GetDockerCertError", map[string]interface{}{"err": dockerBuildInfo.Credential.ErrMsg}), api.DockerCredGetErrorEnum))
-		return
+		return buildInfo.ToFinish(
+			false,
+			i18n.Localize("GetDockerCertError", map[string]interface{}{
+				"err": dockerBuildInfo.Credential.ErrMsg,
+			}),
+			api.DockerCredGetErrorEnum,
+		), false
 	}
 	ctx := context.Background()
 	runner := newBuildDockerRunner(buildInfo)
@@ -171,8 +210,11 @@ func doDockerJob(buildInfo *api.ThirdPartyBuildInfo) {
 		localExist, err = runner.ImageExists(ctx, imageName)
 		if err != nil {
 			logs.WithError(err).Error("DOCKER_JOB|inspect docker image error")
-			dockerBuildFinish(buildInfo.ToFinish(false, i18n.Localize("GetDockerImagesError", map[string]interface{}{"err": err}), api.DockerImagesFetchErrorEnum))
-			return
+			return buildInfo.ToFinish(
+				false,
+				i18n.Localize("GetDockerImagesError", map[string]interface{}{"err": err}),
+				api.DockerImagesFetchErrorEnum,
+			), false
 		}
 	}
 
@@ -185,8 +227,13 @@ func doDockerJob(buildInfo *api.ThirdPartyBuildInfo) {
 		pullOut, err := runner.PullImage(ctx, imageName, dockerBuildInfo.Credential.User, dockerBuildInfo.Credential.Password)
 		if err != nil {
 			logs.WithError(err).Errorf("DOCKER_JOB|pull new image %s error", imageName)
-			dockerBuildFinish(buildInfo.ToFinish(false, i18n.Localize("PullImageError", map[string]interface{}{"name": imageName, "err": err.Error()}), api.DockerImagePullErrorEnum))
-			return
+			return buildInfo.ToFinish(
+				false,
+				i18n.Localize("PullImageError", map[string]interface{}{
+					"name": imageName, "err": err.Error(),
+				}),
+				api.DockerImagePullErrorEnum,
+			), false
 		}
 		if strings.TrimSpace(pullOut) != "" {
 			go postLog(false, pullOut, buildInfo, api.LogtypeLog)
@@ -201,8 +248,7 @@ func doDockerJob(buildInfo *api.ThirdPartyBuildInfo) {
 	if err != nil {
 		errMsg := i18n.Localize("CreateDockerTmpDirError", map[string]interface{}{"err": err.Error()})
 		logs.Error("DOCKER_JOB|" + errMsg)
-		dockerBuildFinish(buildInfo.ToFinish(false, errMsg, api.DockerMakeTmpDirErrorEnum))
-		return
+		return buildInfo.ToFinish(false, errMsg, api.DockerMakeTmpDirErrorEnum), false
 	}
 
 	// 解析docker options
@@ -213,20 +259,18 @@ func doDockerJob(buildInfo *api.ThirdPartyBuildInfo) {
 	)
 	if err != nil {
 		logs.WithError(err).Error("DOCKER_JOB|")
-		dockerBuildFinish(buildInfo.ToFinish(false, err.Error(), api.DockerDockerOptionsErrorEnum))
-		return
+		return buildInfo.ToFinish(false, err.Error(), api.DockerDockerOptionsErrorEnum), false
 	}
 
 	containerName := createArgs[1]
 	creatID, err := runner.CreateContainer(ctx, createArgs)
 	if err != nil {
 		logs.WithError(err).Errorf("DOCKER_JOB|create container %s error", containerName)
-		dockerBuildFinish(buildInfo.ToFinish(
+		return buildInfo.ToFinish(
 			false,
 			i18n.Localize("CreateContainerError", map[string]interface{}{"name": containerName, "err": err.Error()}),
 			api.DockerContainerCreateErrorEnum,
-		))
-		return
+		), false
 	}
 
 	defer func() {
@@ -242,29 +286,38 @@ func doDockerJob(buildInfo *api.ThirdPartyBuildInfo) {
 	// 启动容器
 	if err := runner.StartContainer(ctx, creatID); err != nil {
 		logs.WithError(err).Errorf("DOCKER_JOB|start container %s error", creatID)
-		dockerBuildFinish(buildInfo.ToFinish(
+		return buildInfo.ToFinish(
 			false,
 			i18n.Localize("StartContainerError", map[string]interface{}{"name": containerName, "err": err.Error()}),
 			api.DockerContainerStartErrorEnum,
-		))
-		return
+		), true
 	}
 
+	return waitDockerBuild(ctx, runner, buildInfo, creatID, containerName), true
+}
+
+func waitDockerBuild(
+	ctx context.Context, runner *dockercli.Runner,
+	buildInfo *api.ThirdPartyBuildInfo, creatID, containerName string,
+) *api.ThirdPartyBuildWithStatus {
+	workDir := systemutil.GetWorkDir()
 	statusCode, err := runner.WaitContainer(ctx, creatID)
 	if err != nil {
 		logs.WithError(err).Errorf("DOCKER_JOB|wait container %s over error ", creatID)
-		dockerBuildFinish(buildInfo.ToFinish(
+		return buildInfo.ToFinish(
 			false,
 			i18n.Localize("WaitContainerError", map[string]interface{}{"name": containerName, "err": err.Error()}),
 			api.DockerContainerRunErrorEnum,
-		))
-		return
+		)
 	}
 	if statusCode != 0 {
 		logs.Warn(fmt.Sprintf("DOCKER_JOB|wait container %s over status not 0, exit code %d", creatID, statusCode))
 		msg := ""
 		logFile := func(tag string) (string, error) {
-			logsDir := fmt.Sprintf("%s/%s/logs/%s/%s", workDir, job_docker.LocalDockerWorkSpaceDirName, buildInfo.BuildId, buildInfo.VmSeqId)
+			logsDir := fmt.Sprintf(
+				"%s/%s/logs/%s/%s",
+				workDir, job_docker.LocalDockerWorkSpaceDirName, buildInfo.BuildId, buildInfo.VmSeqId,
+			)
 			logFile := filepath.Join(logsDir, "docker.log")
 			content, err := os.ReadFile(logFile)
 			if err != nil && os.IsNotExist(err) {
@@ -295,15 +348,18 @@ func doDockerJob(buildInfo *api.ThirdPartyBuildInfo) {
 		if msg == longLogTag {
 			msg = ""
 		}
-		dockerBuildFinish(buildInfo.ToFinish(
+		return buildInfo.ToFinish(
 			false,
-			i18n.Localize("ContainerExitCodeNotZero", map[string]interface{}{"name": containerName, "code": statusCode, "msg": msg}),
+			i18n.Localize("ContainerExitCodeNotZero", map[string]interface{}{
+				"name": containerName,
+				"code": statusCode,
+				"msg":  msg,
+			}),
 			api.DockerContainerRunErrorEnum,
-		))
-		return
+		)
 	}
 
-	dockerBuildFinish(buildInfo.ToFinish(true, "", api.NoErrorEnum))
+	return buildInfo.ToFinish(true, "", api.NoErrorEnum)
 }
 
 // dockerBuildFinish docker构建结束相关
@@ -316,14 +372,10 @@ func dockerBuildFinish(buildInfo *api.ThirdPartyBuildWithStatus) {
 	if buildInfo.Success {
 		time.Sleep(8 * time.Second)
 	}
-	result, err := api.WorkerBuildFinish(buildInfo)
-	if err != nil {
-		logs.Error("DOCKER_JOB|send worker build finish failed: ", err.Error())
+	if !buildInfo.Success {
+		notifyInfraFailure(true, buildInfo)
 	}
-	if result.IsNotOk() {
-		logs.Error("DOCKER_JOB|send worker build finish failed: ", result.Message)
-	}
-	logs.Info("DOCKER_JOB|workerBuildFinish done")
+	reportFinish(buildInfo)
 }
 
 type logRoute string

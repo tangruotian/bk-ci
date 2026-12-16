@@ -1,3 +1,30 @@
+/*
+ * Tencent is pleased to support the open source community by making BK-CI 蓝鲸持续集成平台 available.
+ *
+ * Copyright (C) 2019 Tencent.  All rights reserved.
+ *
+ * BK-CI 蓝鲸持续集成平台 is licensed under the MIT license.
+ *
+ * A copy of the MIT License is included in this file.
+ *
+ *
+ * Terms of the MIT License:
+ * ---------------------------------------------------
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+ * documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+ * LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
 package agentcli
 
 import (
@@ -6,7 +33,6 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,11 +45,12 @@ import (
 )
 
 const (
-	diagStatusOK  = "✓"
-	diagStatusLow = "✗ LOW"
+	agentStatusPath = "/ms/environment/api/buildAgent/agent/thirdPartyAgent/status"
+	diagStatusOK    = "✓"
+	diagStatusLow   = "✗ LOW"
 )
 
-// printHealthChecks runs diagnostic checks and appends results to status output.
+// printHealthChecks 只执行命令行需要的检查，避免为展示网络结果额外采集系统日志。
 func printHealthChecks(workDir string) {
 	statusBlankLine()
 	printStep(msg("Health Checks", "健康检查"))
@@ -31,121 +58,48 @@ func printHealthChecks(workDir string) {
 
 	checkDiskSpace(workDir)
 	checkDiskWritable(workDir)
-
-	gateway, _ := readProperty(workDir, "landun.gateway")
-	fileGateway, _ := readProperty(workDir, "landun.fileGateway")
-	httpProxy, _ := readProperty(workDir, "HTTP_PROXY")
-	httpsProxy, _ := readProperty(workDir, "HTTPS_PROXY")
-	noProxy, _ := readProperty(workDir, "NO_PROXY")
-	certPath := filepath.Join(workDir, ".cert")
-
-	tlsConfig := loadCertIfExists(certPath)
-	proxyFunc := buildProxyFunc(httpProxy, httpsProxy, noProxy)
-
-	if gateway != "" {
+	for _, endpoint := range probeGateways(workDir, readProbeProxy(workDir)) {
 		statusBlankLine()
-		checkEndpoint(
-			msg("Gateway", "网关"),
-			gateway,
-			"/ms/environment/api/buildAgent/agent/thirdPartyAgent/status",
-			tlsConfig, proxyFunc, workDir,
-		)
-	}
-	if fileGateway != "" && fileGateway != gateway {
-		statusBlankLine()
-		checkEndpoint(
-			msg("File gateway", "文件网关"),
-			fileGateway, "/",
-			tlsConfig, proxyFunc, workDir,
-		)
+		printEndpointReport(endpoint)
 	}
 
 	statusBlankLine()
-	printCertStatus(certPath)
-
+	printCertStatus(filepath.Join(workDir, ".cert"))
 	printRecentErrorLogs(workDir)
 }
 
-func checkEndpoint(label, host, path string, tlsConfig *tls.Config, proxyFunc func(*http.Request) (*url.URL, error), workDir string) {
-	baseURL := normalizeGateway(host)
-	u, err := url.Parse(baseURL)
-	if err != nil {
-		statusLine("  "+label, msgf("FAIL: invalid URL %q ✗", "失败: 无效 URL %q ✗", host))
+// printEndpointReport 只展示已完成的步骤，失败原因由探测端标明，避免重复发请求。
+func printEndpointReport(r EndpointProbeReport) {
+	label := msg("Gateway", "网关")
+	if r.Label == "fileGateway" {
+		label = msg("File gateway", "文件网关")
+	}
+	printStep(fmt.Sprintf("  %s (%s):", label, r.TargetHost))
+	if len(r.ResolvedIPs) > 0 {
+		statusLine("    DNS resolve", fmt.Sprintf("%s (%dms) ✓", strings.Join(r.ResolvedIPs, ", "), r.DNSLatencyMs))
+	}
+	if r.tcpAddress != "" {
+		statusLine("    TCP connect", fmt.Sprintf("%s (%dms) ✓", r.tcpAddress, r.TCPLatencyMs))
+	}
+	if r.tlsVersion != 0 {
+		statusLine("    TLS handshake", fmt.Sprintf("%s (%dms) ✓", tlsVersionName(r.tlsVersion), r.TLSLatencyMs))
+	}
+	if r.ViaProxy != "" || r.Error == "" {
+		statusLine("    Proxy", proxyLabel(r.ViaProxy))
+	}
+	if r.Error != "" {
+		statusLine("    "+label, msgf("FAIL: %s ✗", "失败: %s ✗", r.Error))
 		return
 	}
-	printStep(fmt.Sprintf("  %s (%s):", label, u.Host))
+	statusLine("    HTTP GET", httpProbeStatus(r))
+}
 
-	// Step 1: DNS
-	start := time.Now()
-	ips, err := net.LookupHost(u.Hostname())
-	elapsed := time.Since(start)
-	if err != nil {
-		statusLine("    DNS resolve", msgf("FAIL: %v ✗", "失败: %v ✗", err))
-		return
+func httpProbeStatus(r EndpointProbeReport) string {
+	mark := diagStatusOK
+	if !r.Healthy {
+		mark = "✗"
 	}
-	statusLine("    DNS resolve", fmt.Sprintf("%s (%v) ✓", strings.Join(ips, ", "), elapsed.Round(time.Millisecond)))
-
-	// Step 2: TCP
-	port := u.Port()
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	addr := net.JoinHostPort(ips[0], port)
-	start = time.Now()
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	elapsed = time.Since(start)
-	if err != nil {
-		statusLine("    TCP connect", msgf("FAIL: %v ✗", "失败: %v ✗", err))
-		return
-	}
-	conn.Close()
-	statusLine("    TCP connect", fmt.Sprintf("%s (%v) ✓", addr, elapsed.Round(time.Millisecond)))
-
-	// Step 3: TLS (if https)
-	if u.Scheme == "https" {
-		start = time.Now()
-		dialer := &net.Dialer{Timeout: 5 * time.Second}
-		tlsConn, err := tls.DialWithDialer(dialer, "tcp", u.Host, tlsConfig)
-		elapsed = time.Since(start)
-		if err != nil {
-			statusLine("    TLS handshake", msgf("FAIL: %v ✗", "失败: %v ✗", err))
-			return
-		}
-		state := tlsConn.ConnectionState()
-		tlsConn.Close()
-		statusLine("    TLS handshake", fmt.Sprintf("%s (%v) ✓",
-			tlsVersionName(state.Version), elapsed.Round(time.Millisecond)))
-	}
-
-	// Step 4: HTTP request with proxy/cert config (same as agent runtime)
-	transport := &http.Transport{
-		TLSClientConfig: tlsConfig,
-		Proxy:           proxyFunc,
-	}
-	httpClient := &http.Client{Transport: transport, Timeout: 10 * time.Second}
-
-	fullURL := baseURL + path
-	req, _ := http.NewRequest("GET", fullURL, nil)
-	setAuthHeaders(req, workDir)
-
-	start = time.Now()
-	resp, err := httpClient.Do(req)
-	elapsed = time.Since(start)
-	if err != nil {
-		statusLine("    HTTP GET", msgf("FAIL: %v ✗", "失败: %v ✗", err))
-		return
-	}
-	resp.Body.Close()
-	statusLine("    HTTP GET", fmt.Sprintf("%d %s (%v) ✓",
-		resp.StatusCode, http.StatusText(resp.StatusCode), elapsed.Round(time.Millisecond)))
-
-	// Proxy info
-	proxyInfo := detectProxyUsed(u, proxyFunc)
-	statusLine("    Proxy", proxyInfo)
+	return fmt.Sprintf("%d %s (%dms) %s", r.HTTPStatus, http.StatusText(r.HTTPStatus), r.HTTPLatencyMs, mark)
 }
 
 func checkDiskWritable(workDir string) {
@@ -196,25 +150,35 @@ func buildProxyFunc(httpProxy, httpsProxy, noProxy string) func(*http.Request) (
 	}
 }
 
-func setAuthHeaders(req *http.Request, workDir string) {
+// 探测只检查目标本身，避免把 Agent 身份头转发到重定向地址。
+func stopProbeRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func newProbeRequest(baseURL, path, workDir string) (*http.Request, error) {
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseURL, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	// 只有主网关的状态接口需要 Agent 凭证，文件网关仅探测连通性。
+	if path != agentStatusPath {
+		return req, nil
+	}
 	projectId, _ := readProperty(workDir, "devops.project.id")
 	agentId, _ := readProperty(workDir, "devops.agent.id")
 	secretKey, _ := readProperty(workDir, "devops.agent.secret.key")
 	req.Header.Set("X-DEVOPS-PROJECT-ID", projectId)
 	req.Header.Set("X-DEVOPS-AGENT-ID", agentId)
 	req.Header.Set("X-DEVOPS-AGENT-SECRET-KEY", secretKey)
+	return req, nil
 }
 
-func detectProxyUsed(target *url.URL, proxyFunc func(*http.Request) (*url.URL, error)) string {
-	req := &http.Request{URL: target}
-	proxyURL, err := proxyFunc(req)
-	if err != nil {
-		return msgf("error: %v", "错误: %v", err)
-	}
-	if proxyURL == nil {
+// proxyLabel 仅显示实际使用的代理主机，不输出 URL 中的认证信息。
+func proxyLabel(host string) string {
+	if host == "" {
 		return msg("direct (no proxy)", "直连 (无代理)")
 	}
-	return proxyURL.Redacted()
+	return host
 }
 
 func printCertStatus(certPath string) {

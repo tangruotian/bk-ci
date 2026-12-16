@@ -28,7 +28,6 @@
 package job
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -39,7 +38,9 @@ import (
 
 // buildManager 二进制构建对象管理
 type buildManager struct {
-	// preInstance 接取的构建任务但还没开始进行构建 [string]bool
+	// 预占转为运行时，快照和并发检查都只能看见其中一个阶段。
+	transition sync.RWMutex
+	// preInstances 按 BuildKey 存储尚未取得 PID 的任务摘要。
 	preInstances sync.Map
 	// instances 正在执行中的构建对象 [int]*api.ThirdPartyBuildInfo
 	instances sync.Map
@@ -79,8 +80,10 @@ func (b *buildManager) GetInstances() []api.ThirdPartyBuildInfo {
 	return result
 }
 
-// GetInstancesWithPid 获取所有运行中的构建实例，返回 pid -> buildInfo 的映射
-func (b *buildManager) GetInstancesWithPid() map[int]*api.ThirdPartyBuildInfo {
+// DiagnosticSnapshot 取同一时刻的运行任务和预占任务。耗时的进程探测留到锁外执行。
+func (b *buildManager) DiagnosticSnapshot() (map[int]*api.ThirdPartyBuildInfo, []api.ThirdPartyTaskInfo) {
+	b.transition.RLock()
+	defer b.transition.RUnlock()
 	result := make(map[int]*api.ThirdPartyBuildInfo)
 	b.instances.Range(func(key, value interface{}) bool {
 		pid := key.(int)
@@ -88,19 +91,54 @@ func (b *buildManager) GetInstancesWithPid() map[int]*api.ThirdPartyBuildInfo {
 		result[pid] = info
 		return true
 	})
-	return result
+	return result, b.pendingTasks()
 }
 
 func (b *buildManager) AddBuild(processId int, buildInfo *api.ThirdPartyBuildInfo) {
-	bytes, _ := json.Marshal(buildInfo)
-	logs.Info("add build: processId: ", processId, ", buildInfo: ", string(bytes))
+	logs.Infof("add build processId=%d build=%s", processId, BuildKey(buildInfo))
+	b.transition.Lock()
 	b.instances.Store(processId, buildInfo)
-	// 启动构建了就删除preInstance
-	b.DeletePreInstance(buildInfo.BuildId)
+	b.DeletePreInstance(BuildKey(buildInfo))
+	b.transition.Unlock()
+	notifyBuildCountChanged()
+}
+
+// OccupiedCount 同时统计正在启动和已拿到 PID 的任务。
+func (b *buildManager) OccupiedCount() int {
+	b.transition.RLock()
+	defer b.transition.RUnlock()
+	return b.GetInstanceCount() + b.GetPreInstancesCount()
+}
+
+func taskInfo(info *api.ThirdPartyBuildInfo) api.ThirdPartyTaskInfo {
+	return api.ThirdPartyTaskInfo{ProjectId: info.ProjectId, BuildId: info.BuildId, VmSeqId: info.VmSeqId, Workspace: info.Workspace}
+}
+
+// TaskSnapshot 用于连接注册与状态上报，不读取磁盘或探测历史进程。
+func (b *buildManager) TaskSnapshot() []api.ThirdPartyTaskInfo {
+	b.transition.RLock()
+	defer b.transition.RUnlock()
+	tasks := b.pendingTasks()
+	b.instances.Range(func(_, value any) bool {
+		tasks = append(tasks, taskInfo(value.(*api.ThirdPartyBuildInfo)))
+		return true
+	})
+	return tasks
+}
+
+// 调用方持有 transition 读锁，避免同一任务在两张表中重复出现。
+func (b *buildManager) pendingTasks() []api.ThirdPartyTaskInfo {
+	tasks := make([]api.ThirdPartyTaskInfo, 0)
+	b.preInstances.Range(func(_, value any) bool {
+		tasks = append(tasks, value.(api.ThirdPartyTaskInfo))
+		return true
+	})
+	return tasks
 }
 
 func (b *buildManager) DeleteBuild(processId int) {
 	b.instances.Delete(processId)
+	notifyBuildCountChanged()
 }
 
 func (b *buildManager) GetPreInstancesCount() int {
@@ -112,18 +150,8 @@ func (b *buildManager) GetPreInstancesCount() int {
 	return i
 }
 
-func (b *buildManager) GetPreInstancesStr() string {
-	var sb strings.Builder
-	b.preInstances.Range(func(k, _ interface{}) bool {
-		sb.WriteString(k.(string))
-		sb.WriteString(",")
-		return true
-	})
-	return sb.String()
-}
-
-func (b *buildManager) AddPreInstance(buildId string) {
-	b.preInstances.Store(buildId, true)
+func (b *buildManager) AddPreInstance(info *api.ThirdPartyBuildInfo) {
+	b.preInstances.Store(BuildKey(info), taskInfo(info))
 }
 
 func (b *buildManager) DeletePreInstance(buildId string) {

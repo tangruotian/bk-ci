@@ -3,7 +3,12 @@
 package config
 
 import (
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -84,5 +89,28 @@ func TestCharsToString(t *testing.T) {
 				t.Errorf("charsToString(%v) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
+	}
+}
+
+// 在隔离的 Linux 容器内验证切换 Worker 用户后，主配置只给该用户主组额外的读权限。
+func TestAgentPropertiesForWorkerGroup(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("changing group requires root")
+	}
+	worker, err := user.Lookup("daemon")
+	if err != nil {
+		t.Skip("missing fixture user daemon")
+	}
+	path := filepath.Join(t.TempDir(), ".agent.properties")
+	if err := writeAgentProperties(path, []byte("fixture"), worker.Username); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	if info.Mode().Perm() != 0640 || stat.Uid != 0 || strconv.Itoa(int(stat.Gid)) != worker.Gid {
+		t.Fatalf("unexpected configuration access: %o, uid=%d gid=%d", info.Mode().Perm(), stat.Uid, stat.Gid)
 	}
 }

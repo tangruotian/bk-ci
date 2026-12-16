@@ -27,16 +27,6 @@
 
 package api
 
-import exitcode "github.com/TencentBlueKing/bk-ci/agent/src/pkg/exiterror"
-
-type ThirdPartyAgentStartInfo struct {
-	HostName      string `json:"hostname"`
-	HostIp        string `json:"hostIp"`
-	DetectOs      string `json:"detectOS"`
-	MasterVersion string `json:"masterVersion"`
-	SlaveVersion  string `json:"version"`
-}
-
 type ThirdPartyBuildInfo struct {
 	ProjectId       string                     `json:"projectId"`
 	BuildId         string                     `json:"buildId"`
@@ -48,15 +38,6 @@ type ThirdPartyBuildInfo struct {
 	ExecuteCount    *int                       `json:"executeCount"`
 	ContainerHashId string                     `json:"containerHashId"`
 }
-
-type BuildJobType string
-
-const (
-	AllBuildType    BuildJobType = "ALL"
-	DockerBuildType BuildJobType = "DOCKER"
-	BinaryBuildType BuildJobType = "BINARY"
-	NoneBuildType   BuildJobType = "NONE"
-)
 
 type ThirdPartyDockerBuildInfo struct {
 	AgentId         string        `json:"agentId"`
@@ -114,21 +95,6 @@ type PipelineResponse struct {
 	Response string `json:"response"`
 }
 
-type AgentHeartbeatInfo struct {
-	MasterVersion           string                     `json:"masterVersion"`
-	SlaveVersion            string                     `json:"slaveVersion"`
-	HostName                string                     `json:"hostName"`
-	AgentIp                 string                     `json:"agentIp"`
-	ParallelTaskCount       int                        `json:"parallelTaskCount"`
-	AgentInstallPath        string                     `json:"agentInstallPath"`
-	StartedUser             string                     `json:"startedUser"`
-	TaskList                []ThirdPartyTaskInfo       `json:"taskList"`
-	Props                   AgentPropsInfo             `json:"props"`
-	DockerParallelTaskCount int                        `json:"dockerParallelTaskCount"`
-	DockerTaskList          []ThirdPartyDockerTaskInfo `json:"dockerTaskList"`
-	ErrorExitData           *exitcode.ExitErrorType    `json:"errorExitData"`
-}
-
 type ThirdPartyTaskInfo struct {
 	ProjectId string `json:"projectId"`
 	BuildId   string `json:"buildId"`
@@ -147,26 +113,6 @@ type AgentPropsInfo struct {
 	JdkVersion        []string           `json:"jdkVersion"`
 	DockerInitFileMd5 DockerInitFileInfo `json:"dockerInitFileMd5"`
 	OsVersion         string             `json:"osVersion"`
-}
-
-type AgentHeartbeatResponse struct {
-	MasterVersion           string            `json:"masterVersion"`
-	SlaveVersion            string            `json:"slaveVersion"`
-	AgentStatus             string            `json:"agentStatus"`
-	ParallelTaskCount       int               `json:"parallelTaskCount"`
-	Envs                    map[string]string `json:"envs"`
-	Gateway                 string            `json:"gateway"`
-	FileGateway             string            `json:"fileGateway"`
-	Props                   AgentPropsResp    `json:"props"`
-	DockerParallelTaskCount int               `json:"dockerParallelTaskCount"`
-	Language                string            `json:"language"`
-	CreateMod               *bool             `json:"createMod"`
-}
-
-type AgentPropsResp struct {
-	IgnoreLocalIps string `json:"ignoreLocalIps"`
-	KeepLogsHours  int    `json:"keepLogsHours"`
-	EnablePipeline bool   `json:"enablePipeline"`
 }
 
 type UpgradeInfo struct {
@@ -235,25 +181,4 @@ type ImageDebugFinish struct {
 	DebugUrl   string `json:"debugUrl"`
 	Success    bool   `json:"success"`
 	Error      *Error `json:"error"`
-}
-
-type AskInfo struct {
-	Enable  AskEnable          `json:"askEnable"`
-	Heart   AgentHeartbeatInfo `json:"heartbeat"`
-	Upgrade *UpgradeInfo       `json:"upgrade"`
-}
-
-type AskEnable struct {
-	Build       BuildJobType `json:"build"`
-	Upgrade     bool         `json:"upgrade"`
-	DockerDebug bool         `json:"dockerDebug"`
-	Pipeline    bool         `json:"pipeline"`
-}
-
-type AskResp struct {
-	Heart    *AgentHeartbeatResponse `json:"heartbeat"`
-	Build    *ThirdPartyBuildInfo    `json:"build"`
-	Upgrade  *UpgradeItem            `json:"upgrade"`
-	Pipeline map[string]any          `json:"pipeline"`
-	Debug    *ImageDebug             `json:"debug"`
 }

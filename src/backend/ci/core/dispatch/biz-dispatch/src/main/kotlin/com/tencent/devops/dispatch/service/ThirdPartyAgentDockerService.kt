@@ -17,17 +17,18 @@ import com.tencent.devops.dispatch.pojo.enums.PipelineTaskStatus
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyBuildDockerInfo
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyDockerDebugDoneInfo
 import com.tencent.devops.dispatch.pojo.thirdpartyagent.ThirdPartyDockerDebugInfo
+import com.tencent.devops.dispatch.service.v2.V2DockerService
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentDockerDebugDoLock
 import com.tencent.devops.dispatch.utils.ThirdPartyAgentUtils
 import com.tencent.devops.environment.api.ServiceNodeResource
 import com.tencent.devops.environment.api.thirdpartyagent.ServiceThirdPartyAgentResource
 import com.tencent.devops.environment.pojo.AgentDockerConfig
 import com.tencent.devops.model.dispatch.tables.records.TDispatchThirdpartyAgentBuildRecord
+import jakarta.ws.rs.NotFoundException
 import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
-import jakarta.ws.rs.NotFoundException
 
 @Service
 @Suppress("ComplexMethod", "NestedBlockDepth")
@@ -36,7 +37,8 @@ class ThirdPartyAgentDockerService @Autowired constructor(
     private val dslContext: DSLContext,
     private val redisOperation: RedisOperation,
     private val thirdPartyAgentDockerDebugDao: ThirdPartyAgentDockerDebugDao,
-    private val thirdPartyAgentBuildDao: ThirdPartyAgentBuildDao
+    private val thirdPartyAgentBuildDao: ThirdPartyAgentBuildDao,
+    private val v2DockerService: V2DockerService
 ) {
     fun startDockerDebug(
         projectId: String,
@@ -236,6 +238,7 @@ class ThirdPartyAgentDockerService @Autowired constructor(
         }
 
         val redisLock = ThirdPartyAgentDockerDebugDoLock(redisOperation, his.buildId, vmSeqId, userId)
+        var created = false
         val id = try {
             redisLock.lock()
             // 锁进来再次查询防止重复入
@@ -262,11 +265,14 @@ class ThirdPartyAgentDockerService @Autowired constructor(
                     userId = userId,
                     thirdPartyAgentWorkspace = his.workspace,
                     dockerInfo = his.dockerInfo
-                )
+                ).also { created = true }
             }
         } finally {
             redisLock.unlock()
         }
+
+        // 只有创建者直推，锁内查到同一条记录的请求只等待结果。
+        if (created) v2DockerService.dispatchDebug(projectId, his.agentId, id)?.let { return it }
 
         return loopWait(id)
     }

@@ -23,12 +23,14 @@ import com.tencent.devops.environment.pojo.thirdpartyagent.BatchFetchNodeInfoRes
 import com.tencent.devops.environment.pojo.thirdpartyagent.OfflinePeriod
 import com.tencent.devops.environment.pojo.thirdpartyagent.ThirdPartAgentUpdateType
 import com.tencent.devops.environment.pojo.thirdpartyagent.UpdateAgentInfo
+import com.tencent.devops.environment.service.thirdpartyagent.v2.AgentV2Hooks
 import com.tencent.devops.environment.utils.ThirdAgentActionAddLock
 import com.tencent.devops.environment.utils.ThirdAgentUpdateEnvLock
 import org.jooq.DSLContext
 import org.jooq.impl.DSL
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
 
@@ -45,7 +47,9 @@ class ThirdPartAgentService @Autowired constructor(
     private val agentDao: ThirdPartyAgentDao,
     private val nodeDao: NodeDao,
     private val tpaOfflinePeriodDao: TPAOfflinePeriodDao,
-    private val environmentPermissionService: EnvironmentPermissionService
+    private val environmentPermissionService: EnvironmentPermissionService,
+    @Lazy
+    private val agentV2Hooks: AgentV2Hooks
 ) {
     fun addAgentAction(
         projectId: String,
@@ -205,11 +209,13 @@ class ThirdPartAgentService @Autowired constructor(
                     agentIds = agents.map { it.id }.toSet(),
                     envStr = objectMapper.writeValueAsString(data)
                 )
+                agentV2Hooks.pushConfigUpdateByAgentIds(projectId, agents.map { it.id }.toSet())
                 return true
             }
 
             else -> return false
         }
+        agentV2Hooks.pushConfigUpdateByAgentIds(projectId, agents.map { it.id }.toSet())
         return true
     }
 
@@ -266,7 +272,7 @@ class ThirdPartAgentService @Autowired constructor(
                 envs = data.envs
             )
         }
-
+        agentV2Hooks.pushConfigUpdateByNode(projectId, nodeId)
         return true
     }
 
@@ -292,7 +298,7 @@ class ThirdPartAgentService @Autowired constructor(
             )
         }
 
-        dslContext.transaction { configuration ->
+        val agentIds = dslContext.transactionResult { configuration ->
             val context = DSL.using(configuration)
             val agentRecords = agentDao.getAgentsByNodeIds(
                 dslContext = context,
@@ -307,14 +313,18 @@ class ThirdPartAgentService @Autowired constructor(
                     params = arrayOf(subIds.joinToString(separator = ","))
                 )
             }
+            val ids = agentRecords.map { it.id }.toSet()
             agentDao.batchUpdateParallelTaskCount(
                 dslContext = context,
                 projectId = projectId,
-                ids = agentRecords.map { it.id }.toSet(),
+                ids = ids,
                 parallelTaskCount = parallelTaskCount,
                 dockerParallelTaskCount = dockerParallelTaskCount
             )
+            ids
         }
+        // 事务内只带出实际更新的 ID，提交后由推送端按需读取最新配置。
+        agentV2Hooks.pushConfigUpdateByAgentIds(projectId, agentIds)
     }
 
     /**

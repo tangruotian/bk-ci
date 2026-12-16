@@ -38,6 +38,11 @@ import (
 )
 
 func AtomicWriteFile(filename string, reader io.Reader, mode os.FileMode) error {
+	return AtomicWriteFileWithGroup(filename, reader, mode, -1)
+}
+
+// AtomicWriteFileWithGroup 在私有临时文件上设置目标组，确保替换时不会短暂授权给错误的组。
+func AtomicWriteFileWithGroup(filename string, reader io.Reader, mode os.FileMode, gid int) error {
 	tempFile, err := os.CreateTemp(filepath.Split(filename))
 	if err != nil {
 		exitcode.CheckOsIoError(filename, err)
@@ -57,6 +62,12 @@ func AtomicWriteFile(filename string, reader io.Reader, mode os.FileMode) error 
 	if _, err := io.Copy(tempFile, reader); err != nil {
 		exitcode.CheckOsIoError(filename, err)
 		return err
+	}
+
+	if gid >= 0 {
+		if err := tempFile.Chown(-1, gid); err != nil {
+			return err
+		}
 	}
 
 	// fsync 强制落盘，防止系统崩溃时数据丢失

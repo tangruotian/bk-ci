@@ -67,10 +67,7 @@ func (j *JdkVersionType) SetVersionAndTime(v []string, t time.Time) {
 
 // SyncJdkVersion 同步jdk版本信息
 func (j *JdkVersionType) SyncJdkVersion() error {
-	jdkPath := config.GAgentConfig.Jdk17DirPath
-	if j.vNum == jdk8 {
-		jdkPath = config.GAgentConfig.JdkDirPath
-	}
+	jdkPath := j.javaDir()
 
 	// 获取jdk文件状态以及时间
 	stat, err := os.Stat(jdkPath)
@@ -121,9 +118,9 @@ func (j *JdkVersionType) getJdkVersion() ([]string, error) {
 	var err error
 	switch j.vNum {
 	case jdk8:
-		jdkVersion, err = command.RunCommand(j.GetJava(), []string{"-version"}, "", nil)
+		jdkVersion, err = command.RunVersionCommand(j.GetJava(), []string{"-version"}, "", nil)
 	case jdk17:
-		jdkVersion, err = command.RunCommand(j.GetJava(), []string{"--version"}, "", nil)
+		jdkVersion, err = command.RunVersionCommand(j.GetJava(), []string{"--version"}, "", nil)
 	}
 
 	if err != nil {
@@ -242,26 +239,26 @@ const (
 	winJdkBinPath   = "/bin/java.exe"
 )
 
-// GetJava 获取本地java路径，区分版本
-func (j *JdkVersionType) GetJava() string {
-	switch j.vNum {
-	case jdk8:
-		if systemutil.IsMacos() {
-			return config.GAgentConfig.JdkDirPath + macosJdkBinPath
-		} else if systemutil.IsWindows() {
-			return config.GAgentConfig.JdkDirPath + winJdkBinPath
-		} else {
-			return config.GAgentConfig.JdkDirPath + linuxJdkBinPath
-		}
-	default:
-		if systemutil.IsMacos() {
-			return config.GAgentConfig.Jdk17DirPath + macosJdkBinPath
-		} else if systemutil.IsWindows() {
-			return config.GAgentConfig.Jdk17DirPath + winJdkBinPath
-		} else {
-			return config.GAgentConfig.Jdk17DirPath + linuxJdkBinPath
-		}
+// javaDir 与升级写入共用配置锁，避免周期上报与切换 JDK 目录并发读写。
+func (j *JdkVersionType) javaDir() string {
+	config.RuntimeMu.RLock()
+	defer config.RuntimeMu.RUnlock()
+	if j.vNum == jdk8 {
+		return config.GAgentConfig.JdkDirPath
 	}
+	return config.GAgentConfig.Jdk17DirPath
+}
+
+// GetJava 按本机平台返回对应的可执行文件。
+func (j *JdkVersionType) GetJava() string {
+	dir := j.javaDir()
+	if systemutil.IsMacos() {
+		return dir + macosJdkBinPath
+	}
+	if systemutil.IsWindows() {
+		return dir + winJdkBinPath
+	}
+	return dir + linuxJdkBinPath
 }
 
 func (j *JdkVersionType) GetJavaOrNull() string {
@@ -282,27 +279,21 @@ func GetJavaLatest() string {
 	return jdk17path
 }
 
+// SetJavaDir 写入目录后让下一次状态报告重新检测版本，保存文件时由 SaveConfig 自行加读锁。
 func (j *JdkVersionType) SetJavaDir(dir string) {
-	switch j.vNum {
-	case jdk8:
-		if dir == config.GAgentConfig.JdkDirPath {
-			return
-		}
-		config.GAgentConfig.JdkDirPath = dir
-		err := config.GAgentConfig.SaveConfig()
-		if err != nil {
-			j.logs.WithError(err).Errorf("saveJdk %d Dir %s failed", j.vNum, dir)
-			return
-		}
-	default:
-		if dir == config.GAgentConfig.Jdk17DirPath {
-			return
-		}
-		config.GAgentConfig.Jdk17DirPath = dir
-		err := config.GAgentConfig.SaveConfig()
-		if err != nil {
-			j.logs.WithError(err).Errorf("saveJdk %d Dir %s failed", j.vNum, dir)
-			return
-		}
+	config.RuntimeMu.Lock()
+	target := &config.GAgentConfig.Jdk17DirPath
+	if j.vNum == jdk8 {
+		target = &config.GAgentConfig.JdkDirPath
+	}
+	if dir == *target {
+		config.RuntimeMu.Unlock()
+		return
+	}
+	*target = dir
+	config.RuntimeMu.Unlock()
+	j.SetVersionAndTime(nil, time.Time{})
+	if err := config.GAgentConfig.SaveConfig(); err != nil {
+		j.logs.WithError(err).Errorf("saveJdk %d Dir %s failed", j.vNum, dir)
 	}
 }

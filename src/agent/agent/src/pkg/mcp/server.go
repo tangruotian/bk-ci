@@ -54,7 +54,9 @@ const (
 // resolvePort 确定 MCP Server 监听端口。
 // 如果配置中已有端口号且可用，则直接使用；否则随机分配一个新端口并写回配置。
 func resolvePort() (int, error) {
+	config.RuntimeMu.RLock()
 	cfgPort := config.GAgentConfig.McpServerPort
+	config.RuntimeMu.RUnlock()
 
 	if cfgPort <= 0 {
 		// 配置中无端口，随机分配并持久化
@@ -65,7 +67,9 @@ func resolvePort() (int, error) {
 		port := listener.Addr().(*net.TCPAddr).Port
 		listener.Close()
 
+		config.RuntimeMu.Lock()
 		config.GAgentConfig.McpServerPort = port
+		config.RuntimeMu.Unlock()
 		if err := config.GAgentConfig.SaveConfig(); err != nil {
 			logs.Warnf("mcp server save port to config failed: %v", err)
 		}

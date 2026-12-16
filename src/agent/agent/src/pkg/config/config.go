@@ -34,7 +34,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,19 +55,21 @@ import (
 )
 
 const (
-	KeyProjectId         = "devops.project.id"
-	KeyAgentId           = "devops.agent.id"
-	KeySecretKey         = "devops.agent.secret.key"
-	KeyDevopsGateway     = "landun.gateway"
-	KeyDevopsFileGateway = "landun.fileGateway"
-	KeyTaskCount         = "devops.parallel.task.count"
-	KeyEnvType           = "landun.env"
-	KeySlaveUser         = "devops.slave.user"
-	KeyCollectorOn       = "devops.agent.collectorOn"
-	KeyRequestTimeoutSec = "devops.agent.request.timeout.sec"
-	KeyDetectShell       = "devops.agent.detect.shell"
-	KeyIgnoreLocalIps    = "devops.agent.ignoreLocalIps"
-	KeyLogsKeepHours     = "devops.agent.logs.keep.hours"
+	KeyProjectId             = "devops.project.id"
+	KeyAgentId               = "devops.agent.id"
+	KeySecretKey             = "devops.agent.secret.key"
+	KeyDevopsGateway         = "landun.gateway"
+	KeyDevopsFileGateway     = "landun.fileGateway"
+	KeyTaskCount             = "devops.parallel.task.count"
+	KeyEnvType               = "landun.env"
+	KeySlaveUser             = "devops.slave.user"
+	KeyCollectorManifestURL  = "devops.agent.collector.manifest.url"
+	KeyCollectorConfigFile   = "devops.agent.collector.config"
+	KeyCollectorCgroupParent = "devops.agent.collector.cgroup.parent"
+	KeyRequestTimeoutSec     = "devops.agent.request.timeout.sec"
+	KeyDetectShell           = "devops.agent.detect.shell"
+	KeyIgnoreLocalIps        = "devops.agent.ignoreLocalIps"
+	KeyLogsKeepHours         = "devops.agent.logs.keep.hours"
 	// KeyJdkDirPath 这个key不会预先出现在配置文件中，因为workdir未知，需要第一次动态获取
 	KeyJdkDirPath = "devops.agent.jdk.dir.path"
 	// KeyJdk17DirPath 最新的 jdk 路径，因为需要一段时间的兼容所以和 KeyJdkDirPath 共存
@@ -92,7 +96,9 @@ type AgentConfig struct {
 	ParallelTaskCount       int
 	EnvType                 string
 	SlaveUser               string
-	CollectorOn             bool
+	CollectorManifestURL    string
+	CollectorConfigFile     string
+	CollectorCgroupParent   string
 	TimeoutSec              int64
 	DetectShell             bool
 	IgnoreLocalIps          string
@@ -113,6 +119,7 @@ type AgentConfig struct {
 // AgentEnv Agent 环境配置
 type AgentEnv struct {
 	OsName           string
+	ipMu             sync.RWMutex
 	agentIp          string
 	HostName         string
 	AgentVersion     string
@@ -127,19 +134,22 @@ type AgentEnv struct {
 	InstallType string
 }
 
+// GetAgentIp 同时供注册、指标和采集器读取，IP 变化时与后台刷新互斥。
 func (e *AgentEnv) GetAgentIp() string {
+	e.ipMu.RLock()
+	defer e.ipMu.RUnlock()
 	return e.agentIp
 }
 
+// SetAgentIp 先发布新值再通知订阅者，避免在锁内回调。
 func (e *AgentEnv) SetAgentIp(ip string) {
-	if e.agentIp == ip {
-		return
-	}
-	// IP变更时发送事件
-	if e.agentIp != "" && ip != "127.0.0.1" {
+	e.ipMu.Lock()
+	previous := e.agentIp
+	e.agentIp = ip
+	e.ipMu.Unlock()
+	if previous != "" && ip != previous && ip != "127.0.0.1" {
 		EBus.Publish(IpEvent, ip)
 	}
-	e.agentIp = ip
 }
 
 var GAgentEnv *AgentEnv
@@ -191,8 +201,8 @@ func LoadAgentEnv() {
 // 更像是一些路由器的192开头的IP，属于干扰IP，安装了这类软件的windows机器IP都会变成相同，所以需要忽略掉
 func LoadAgentIp() {
 	var splitIps []string
-	if len(GAgentConfig.IgnoreLocalIps) > 0 {
-		splitIps = util.SplitAndTrimSpace(GAgentConfig.IgnoreLocalIps, ",")
+	if ips := Snapshot().IgnoreLocalIps; len(ips) > 0 {
+		splitIps = util.SplitAndTrimSpace(ips, ",")
 	}
 	GAgentEnv.SetAgentIp(systemutil.GetAgentIp(splitIps))
 }
@@ -228,11 +238,10 @@ func DetectAgentVersionByDir(workDir string) string {
 		}
 	}
 
-	output, err := command.RunCommand(agentExecutable, []string{"version"}, workDir, nil)
+	output, err := command.RunVersionCommand(agentExecutable, []string{"version"}, workDir, nil)
 	if err != nil {
 		logs.Warn("detect agent version failed: ", err.Error())
 		logs.Warn("output: ", string(output))
-		GAgentEnv.AgentVersion = ""
 		return ""
 	}
 	agentVersion := strings.TrimSpace(string(output))
@@ -306,10 +315,6 @@ func LoadAgentConfig() error {
 		slaveUser = systemutil.GetCurrentUser().Username
 	}
 
-	collectorOn, err := conf.Section("").Key(KeyCollectorOn).Bool()
-	if err != nil {
-		collectorOn = true
-	}
 	timeout, err := conf.Section("").Key(KeyRequestTimeoutSec).Int64()
 	if err != nil {
 		timeout = 5
@@ -373,7 +378,7 @@ func LoadAgentConfig() error {
 	// -----------
 
 	GAgentConfig.Gateway = landunGateway
-	systemutil.DevopsGateway = landunGateway
+	systemutil.SetDevopsGateway(landunGateway)
 	logs.Info("Gateway: ", GAgentConfig.Gateway)
 
 	GAgentConfig.FileGateway = landunFileGateway
@@ -389,7 +394,6 @@ func LoadAgentConfig() error {
 	logs.Info("AgentId: ", GAgentConfig.AgentId)
 
 	GAgentConfig.SecretKey = secretKey
-	logs.Info("SecretKey: ", GAgentConfig.SecretKey)
 
 	GAgentConfig.EnvType = envType
 	logs.Info("EnvType: ", GAgentConfig.EnvType)
@@ -400,8 +404,9 @@ func LoadAgentConfig() error {
 	GAgentConfig.SlaveUser = slaveUser
 	logs.Info("SlaveUser: ", GAgentConfig.SlaveUser)
 
-	GAgentConfig.CollectorOn = collectorOn
-	logs.Info("CollectorOn: ", GAgentConfig.CollectorOn)
+	GAgentConfig.CollectorManifestURL = strings.TrimSpace(conf.Section("").Key(KeyCollectorManifestURL).String())
+	GAgentConfig.CollectorConfigFile = strings.TrimSpace(conf.Section("").Key(KeyCollectorConfigFile).String())
+	GAgentConfig.CollectorCgroupParent = strings.TrimSpace(conf.Section("").Key(KeyCollectorCgroupParent).String())
 
 	GAgentConfig.TimeoutSec = timeout
 	logs.Info("TimeoutSec: ", GAgentConfig.TimeoutSec)
@@ -442,7 +447,10 @@ func LoadAgentConfig() error {
 	GAgentConfig.HTTPProxy = httpProxy
 	GAgentConfig.HTTPSProxy = httpsProxy
 	GAgentConfig.NOProxy = noProxy
-	logs.Infof("Proxy config loaded, http=%t https=%t no_proxy=%t", GAgentConfig.HTTPProxy != "", GAgentConfig.HTTPSProxy != "", GAgentConfig.NOProxy != "")
+	logs.Infof(
+		"Proxy config loaded, http=%t https=%t no_proxy=%t",
+		GAgentConfig.HTTPProxy != "", GAgentConfig.HTTPSProxy != "", GAgentConfig.NOProxy != "",
+	)
 
 	// 初始化 GAgentConfig 写入一次配置, 往文件中写入一次程序中新添加的 key
 	return GAgentConfig.SaveConfig()
@@ -451,9 +459,66 @@ func LoadAgentConfig() error {
 // 可能存在不同协诚写入文件的操作，加上锁保险些
 var saveConfigLock = sync.Mutex{}
 
+// RuntimeMu 保护 V2 热更新的字段。只在读写内存时持锁，禁止在写锁内调用 SaveConfig 或网络服务。
+var RuntimeMu sync.RWMutex
+
+// RuntimeSettings 将一个版本的可变配置复制给读协程，避免将全局配置的指针传到异步任务。
+type RuntimeSettings struct {
+	ParallelTaskCount, DockerParallelTaskCount                           int
+	Gateway, FileGateway, Language, CollectorManifestURL, IgnoreLocalIps string
+	EnablePipeline                                                       bool
+	EnableDockerBuild                                                    bool
+	LogsKeepHours                                                        int
+}
+
+func Snapshot() RuntimeSettings {
+	RuntimeMu.RLock()
+	defer RuntimeMu.RUnlock()
+	c := GAgentConfig
+	if c == nil {
+		return RuntimeSettings{}
+	}
+	return RuntimeSettings{
+		c.ParallelTaskCount,
+		c.DockerParallelTaskCount,
+		c.Gateway,
+		c.FileGateway,
+		c.Language,
+		c.CollectorManifestURL,
+		c.IgnoreLocalIps,
+		c.EnablePipeline,
+		c.EnableDockerBuild,
+		c.LogsKeepHours,
+	}
+}
+
+// proxyLock guards only the proxy fields. It is read on every HTTP request, so
+// it must not be the file-writing saveConfigLock.
+var proxyLock sync.RWMutex
+
+// writeAgentProperties 配置包含密钥，默认仅允许服务账户访问。
+// 只有 Linux 会切换 Worker 账户，Worker 直接读取主配置，因此只额外授予其主组读权限。
+func writeAgentProperties(path string, data []byte, slaveUser string) error {
+	if runtime.GOOS == "linux" && slaveUser != "" && slaveUser != systemutil.GetCurrentUser().Username {
+		worker, err := user.Lookup(slaveUser)
+		if err == nil {
+			gid, err := strconv.Atoi(worker.Gid)
+			if err != nil || gid < 0 {
+				return fmt.Errorf("invalid worker group %q", worker.Gid)
+			}
+			return innerFileUtil.AtomicWriteFileWithGroup(path, bytes.NewReader(data), 0640, gid)
+		}
+		// 尚未创建的用户无法启动 Worker，先保留 Agent 自身的读写权限。
+		logs.Warnf("worker lookup failed, saving owner-only configuration: %v", err)
+	}
+	return innerFileUtil.AtomicWriteFile(path, bytes.NewReader(data), 0600)
+}
+
 // SaveConfig 将配置回写到agent.properties文件保存
 func (a *AgentConfig) SaveConfig() error {
 	saveConfigLock.Lock()
+	RuntimeMu.RLock()
+	defer RuntimeMu.RUnlock()
 	defer func() {
 		saveConfigLock.Unlock()
 	}()
@@ -469,6 +534,9 @@ func (a *AgentConfig) SaveConfig() error {
 	content.WriteString(KeyTaskCount + "=" + strconv.Itoa(GAgentConfig.ParallelTaskCount) + "\n")
 	content.WriteString(KeyEnvType + "=" + GAgentConfig.EnvType + "\n")
 	content.WriteString(KeySlaveUser + "=" + GAgentConfig.SlaveUser + "\n")
+	content.WriteString(KeyCollectorManifestURL + "=" + GAgentConfig.CollectorManifestURL + "\n")
+	content.WriteString(KeyCollectorConfigFile + "=" + GAgentConfig.CollectorConfigFile + "\n")
+	content.WriteString(KeyCollectorCgroupParent + "=" + GAgentConfig.CollectorCgroupParent + "\n")
 	content.WriteString(KeyRequestTimeoutSec + "=" + strconv.FormatInt(GAgentConfig.TimeoutSec, 10) + "\n")
 	content.WriteString(KeyDetectShell + "=" + strconv.FormatBool(GAgentConfig.DetectShell) + "\n")
 	content.WriteString(KeyIgnoreLocalIps + "=" + GAgentConfig.IgnoreLocalIps + "\n")
@@ -481,9 +549,10 @@ func (a *AgentConfig) SaveConfig() error {
 	content.WriteString(KeyImageDebugPortRange + "=" + GAgentConfig.ImageDebugPortRange + "\n")
 	content.WriteString(KeyEnablePipeline + "=" + strconv.FormatBool(GAgentConfig.EnablePipeline) + "\n")
 	content.WriteString(KeyMcpServerPort + "=" + strconv.Itoa(GAgentConfig.McpServerPort) + "\n")
-	content.WriteString(KeyHTTPProxy + "=" + GAgentConfig.HTTPProxy + "\n")
-	content.WriteString(KeyHTTPSProxy + "=" + GAgentConfig.HTTPSProxy + "\n")
-	content.WriteString(KeyNOProxy + "=" + GAgentConfig.NOProxy + "\n")
+	proxy := GAgentConfig.GetPersistedProxyEnvs()
+	content.WriteString(KeyHTTPProxy + "=" + proxy[KeyHTTPProxy] + "\n")
+	content.WriteString(KeyHTTPSProxy + "=" + proxy[KeyHTTPSProxy] + "\n")
+	content.WriteString(KeyNOProxy + "=" + proxy[KeyNOProxy] + "\n")
 
 	// 写前校验：解析即将写入的内容，确保必填字段完整有效，防止写入损坏的配置
 	if err := validateConfigContent(content.Bytes()); err != nil {
@@ -494,12 +563,14 @@ func (a *AgentConfig) SaveConfig() error {
 	// 备份已有文件到 .bak（best-effort，失败不阻塞主流程）
 	bakPath := filePath + ".bak"
 	if existing, readErr := os.ReadFile(filePath); readErr == nil && len(existing) > 0 {
-		_ = os.WriteFile(bakPath, existing, 0666)
+		if err := innerFileUtil.AtomicWriteFile(bakPath, bytes.NewReader(existing), 0600); err != nil {
+			logs.Warnf("config backup failed: %v", err)
+		}
 	}
 
 	// 原子写入：复用 innerFileUtil.AtomicWriteFile（临时文件 → fsync → rename）
 	data := content.Bytes()
-	err := innerFileUtil.AtomicWriteFile(filePath, bytes.NewReader(data), 0666)
+	err := writeAgentProperties(filePath, data, GAgentConfig.SlaveUser)
 	if err != nil {
 		logs.Error("atomic write config failed:", err.Error())
 		return errors.New("write config failed")
@@ -522,6 +593,27 @@ func (a *AgentConfig) SaveConfig() error {
 // validateConfigContent 解析配置字节内容，检查必填字段是否完整有效。
 // 用于写前校验，防止将损坏或不完整的配置写入磁盘。
 func validateConfigContent(data []byte) error {
+	return checkConfig(data, false)
+}
+
+// ValidateConfigContent 用写入配置时的同一套校验规则检查升级兼容性，不写文件或全局状态。
+func ValidateConfigContent(data []byte) error { return checkConfig(data, true) }
+
+// UpgradeProbeConfig 只读取连接需要的配置，候选进程不能修复或重写运行中 Agent 的文件。
+func UpgradeProbeConfig(data []byte) (*AgentConfig, error) {
+	conf, err := ini.Load(data)
+	if err != nil {
+		return nil, err
+	}
+	get := func(key string) string { return strings.TrimSpace(conf.Section("").Key(key).String()) }
+	return &AgentConfig{
+		ProjectId: get(KeyProjectId), AgentId: get(KeyAgentId), SecretKey: get(KeySecretKey),
+		Gateway:   get(KeyDevopsGateway),
+		HTTPProxy: get(KeyHTTPProxy), HTTPSProxy: get(KeyHTTPSProxy), NOProxy: get(KeyNOProxy),
+	}, nil
+}
+
+func checkConfig(data []byte, strict bool) error {
 	conf, err := ini.Load(data)
 	if err != nil {
 		return fmt.Errorf("parse config content: %w", err)
@@ -543,6 +635,17 @@ func validateConfigContent(data []byte) error {
 		}
 	}
 
+	if strict {
+		if strings.TrimSpace(s.Key(KeyEnvType).String()) == "" {
+			return fmt.Errorf("invalid envType")
+		}
+		if s.HasKey(KeyDockerTaskCount) {
+			n, err := s.Key(KeyDockerTaskCount).Int()
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid dockerParallelTaskCount")
+			}
+		}
+	}
 	taskCount, err := s.Key(KeyTaskCount).Int()
 	if err != nil || taskCount < 0 {
 		return fmt.Errorf("invalid parallelTaskCount")
@@ -573,7 +676,7 @@ func loadConfigFromBackup(configPath, bakPath string) (*ini.File, error) {
 	}
 
 	// 将备份内容恢复到主配置文件（使用原子写入保证安全）
-	if restoreErr := innerFileUtil.AtomicWriteFile(configPath, bytes.NewReader(bakData), 0666); restoreErr != nil {
+	if restoreErr := writeAgentProperties(configPath, bakData, strings.TrimSpace(conf.Section("").Key(KeySlaveUser).String())); restoreErr != nil {
 		logs.Warnf("failed to restore backup to main config: %s (proceeding with in-memory backup)", restoreErr)
 	} else {
 		logs.Info("restored config from backup file to main config path")
@@ -584,6 +687,11 @@ func loadConfigFromBackup(configPath, bakPath string) (*ini.File, error) {
 
 // GetAuthHeaderMap 生成鉴权头部
 func (a *AgentConfig) GetPersistedProxyEnvs() map[string]string {
+	if a == nil {
+		return nil
+	}
+	proxyLock.RLock()
+	defer proxyLock.RUnlock()
 	proxyEnvs := make(map[string]string)
 	if a.HTTPProxy != "" {
 		proxyEnvs[KeyHTTPProxy] = a.HTTPProxy
@@ -598,6 +706,8 @@ func (a *AgentConfig) GetPersistedProxyEnvs() map[string]string {
 }
 
 func (a *AgentConfig) SyncPersistedProxyEnvs(envMap map[string]string) bool {
+	proxyLock.Lock()
+	defer proxyLock.Unlock()
 	getValue := func(keys ...string) string {
 		for _, key := range keys {
 			if v, ok := envMap[key]; ok {
@@ -638,6 +748,8 @@ func GetDockerInitFilePath() string {
 }
 
 func GetGateWay() string {
+	RuntimeMu.RLock()
+	defer RuntimeMu.RUnlock()
 	if strings.HasPrefix(GAgentConfig.Gateway, "http") || strings.HasPrefix(GAgentConfig.Gateway, "https") {
 		return GAgentConfig.Gateway
 	} else {
@@ -665,14 +777,17 @@ func initCert() {
 		logs.Warnf("Reading server certificate: %s", err)
 		return
 	}
-	logs.Infof("Cert content is: %s", string(caCert))
+	logs.Infof("loading CA certificate from %s", AbsCertFilePath)
 	caCertPool, err := x509.SystemCertPool()
 	// Windows 下 SystemCertPool 返回 nil
 	if err != nil || caCertPool == nil {
-		logs.Warnf("get system cert pool fail: %s or system cert pool is nil, use new cert pool", err.Error())
+		logs.Warnf("get system cert pool fail: %s or system cert pool is nil, use new cert pool", fmt.Sprint(err))
 		caCertPool = x509.NewCertPool()
 	}
-	caCertPool.AppendCertsFromPEM(caCert)
+	if !caCertPool.AppendCertsFromPEM(caCert) {
+		logs.Warn("invalid CA certificate")
+		return
+	}
 	tlsConfig := &tls.Config{RootCAs: caCertPool}
 	http.DefaultTransport.(*http.Transport).TLSClientConfig = tlsConfig
 	logs.Info("load cert success")

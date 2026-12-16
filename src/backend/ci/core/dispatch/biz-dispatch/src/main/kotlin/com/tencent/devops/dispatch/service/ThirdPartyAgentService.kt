@@ -80,14 +80,17 @@ import com.tencent.devops.model.dispatch.tables.records.TDispatchThirdpartyAgent
 import com.tencent.devops.notify.api.service.ServiceNotifyMessageTemplateResource
 import com.tencent.devops.notify.pojo.SendNotifyMessageTemplateRequest
 import com.tencent.devops.process.api.service.ServiceBuildResource
+import jakarta.annotation.PreDestroy
 import jakarta.ws.rs.NotFoundException
 import java.time.LocalDateTime
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
@@ -256,7 +259,7 @@ class ThirdPartyAgentService @Autowired constructor(
 
             if (agentResult.data!!.secretKey != secretKey) {
                 logger.warn(
-                    "The secretKey($secretKey) is not match the expect one(${agentResult.data!!.secretKey} " +
+                    "Agent credential mismatch " +
                             "of project($projectId) and agent($agentId)"
                 )
                 throw NotFoundException("Fail to get the agent")
@@ -293,7 +296,7 @@ class ThirdPartyAgentService @Autowired constructor(
                             " claim failed, cause: ${e.message} agent project($projectId)"
                 )
             }
-            pipelineEventDispatcher.dispatch(
+            broadcastBuildStarted(
                 // 第三方构建机启动
                 PipelineBuildStatusBroadCastEvent(
                     source = "third-party-agent-start-$agentId", projectId = build.projectId,
@@ -344,7 +347,7 @@ class ThirdPartyAgentService @Autowired constructor(
                             credInfo = dockerInfo.credential!!
                         )
                     } catch (e: Exception) {
-                        logger.error("$projectId agent docker build get ticket ${dockerInfo.credential} error", e)
+                        logger.error("$projectId agent docker build get ticket error", e)
                         errMsg = e.message
                         Pair(null, null)
                     }
@@ -374,6 +377,35 @@ class ThirdPartyAgentService @Autowired constructor(
         } catch (ignored: Throwable) {
             logger.warn("Fail to start build for agent($agentId)", ignored)
             throw ignored
+        }
+    }
+
+    // RabbitMQ 断连时 StreamBridge 重连可阻塞数十秒。隔离广播与 ask 线程，避免任务已认领却无法返回。
+    private val startEventExecutor = ThreadPoolExecutor(
+        4, 4, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue(256),
+        { task -> Thread(task, "agent-build-start-event").apply { isDaemon = true } }
+    )
+
+    @PreDestroy
+    fun shutdown() {
+        askExecutor.shutdown()
+        startEventExecutor.shutdown()
+    }
+
+    private fun broadcastBuildStarted(event: PipelineBuildStatusBroadCastEvent) {
+        try {
+            // 正常情况下维持先广播再返回的顺序。超时后让原发送继续，不重复投递或回退已认领的任务。
+            startEventExecutor.submit { pipelineEventDispatcher.dispatch(event) }
+                .get(START_EVENT_WAIT_SECONDS, TimeUnit.SECONDS)
+        } catch (e: TimeoutException) {
+            logger.warn("Build start broadcast still pending|buildId=${event.buildId}")
+        } catch (e: RejectedExecutionException) {
+            logger.error("Build start broadcast queue full or stopped|buildId=${event.buildId}", e)
+        } catch (e: ExecutionException) {
+            logger.warn("Build start broadcast failed|buildId=${event.buildId}", e.cause)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            logger.warn("Interrupted waiting for build start broadcast|buildId=${event.buildId}")
         }
     }
 
@@ -671,6 +703,7 @@ class ThirdPartyAgentService @Autowired constructor(
             throw NotFoundException("Fail to get the agent")
         }
 
+        // TODO(R01) 改派后的迟到回执仍可能影响新 Agent，后续更新终态时需同时校验执行归属。
         // 有些并发情况可能会导致在finish时AgentBuild状态没有被置为Done在这里改一下
         val buildRecord = thirdPartyAgentBuildDao.getWithExecuteCount(
             dslContext,
@@ -1031,6 +1064,7 @@ class ThirdPartyAgentService @Autowired constructor(
 
         // 排队中/运行中的任务一次取出的上限，线上单个构建机的活跃任务最多几百条
         private const val ACTIVE_BUILDS_MAX = 1000
+        private const val START_EVENT_WAIT_SECONDS = 1L
 
         private const val QUEUE_RETRY_COUNT = 3
 

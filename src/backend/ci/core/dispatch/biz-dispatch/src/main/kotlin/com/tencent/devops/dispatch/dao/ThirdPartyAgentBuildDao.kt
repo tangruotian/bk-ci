@@ -1429,4 +1429,19 @@ class ThirdPartyAgentBuildDao {
         } else {
             DSL.noCondition()
         }
+
+    // 启动监控仅回退原机器上仍处于 RUNNING 的记录，避免覆盖并发取消或改派。
+    fun rollbackQueueBuild(dslContext: DSLContext, id: Long, agentId: String): Boolean {
+        with(TDispatchThirdpartyAgentBuild.T_DISPATCH_THIRDPARTY_AGENT_BUILD) {
+            val now = LocalDateTime.now()
+            return dslContext.update(this)
+                .set(STATUS, PipelineTaskStatus.QUEUE.status)
+                .set(UPDATED_TIME, now)
+                .set(TIME_INTERVAL, field("TIMESTAMPDIFF(SECOND, {0}, {1})", Long::class.java, CREATED_TIME, now))
+                .where(ID.eq(id))
+                .and(AGENT_ID.eq(agentId))
+                .and(STATUS.eq(PipelineTaskStatus.RUNNING.status))
+                .execute() == 1
+        }
+    }
 }

@@ -61,7 +61,8 @@ class ThirdPartyAgentDockerConfigLookupTest {
         thirdPartyAgentActionDao = mockk(),
         thirdPartAgentService = mockk(),
         envService = envService,
-        nodeSpecService = mockk(relaxed = true)
+        nodeSpecService = mockk(relaxed = true),
+        agentV2Hooks = mockk()
     )
 
     @BeforeEach

@@ -242,7 +242,8 @@ func TestNewRunnerWithEvent(t *testing.T) {
 }
 
 func TestListContainersParse(t *testing.T) {
-	lines := "id1\tname1\t2024-01-01 00:00:00 +0000 UTC\trunning\tUp 1 hour\nid2\tname2\t2024-01-02 00:00:00 +0000 UTC\texited\tExited (0)"
+	lines := "id1\tname1\t2024-01-01 00:00:00 +0000 UTC\trunning\tUp 1 hour\n" +
+		"id2\tname2\t2024-01-02 00:00:00 +0000 UTC\texited\tExited (0)"
 	_ = lines
 	// parsing is indirectly tested via the split logic: keep a smoke test on tab count
 	parts := len([]rune(lines))
@@ -301,7 +302,10 @@ func TestClassifyStreamLevel(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := classifyStreamLevel(tt.isStderr, tt.runErr, tt.output, tt.args); got != tt.want {
-				t.Errorf("classifyStreamLevel(%v, %v, %q, %v) = %q, want %q", tt.isStderr, tt.runErr != nil, tt.output, tt.args, got, tt.want)
+				t.Errorf(
+					"classifyStreamLevel(%v, %v, %q, %v) = %q, want %q",
+					tt.isStderr, tt.runErr != nil, tt.output, tt.args, got, tt.want,
+				)
 			}
 		})
 	}

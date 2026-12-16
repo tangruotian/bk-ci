@@ -45,6 +45,12 @@ BK-CI Agent（又称"第三方构建机"）是一个部署在用户自有机器�
 | [升级与重装机制](guide/upgrade-and-reinstall.md) | 自动升级流程、`reinstall` 完全重装、保留文件清单 |
 | [故障排查与状态检查](guide/troubleshooting.md) | `status` 命令解读、健康检查项、常见故障排查步骤 |
 
+### 设计文档 (`design/`)
+
+| 文档 | 说明 |
+|------|------|
+| [Agent V2 架构设计与一期验收](design/bk-ci-agent-v2-architecture-rfc.md) | 仅使用 WebSocket 的 V2 控制通道、与 V1 共用的构建和升级逻辑、重连与重启边界、独立监控采集、发布前自检及负载验收 |
+
 ### 常见问题 (`faq/`)
 
 | 文档 | 说明 |

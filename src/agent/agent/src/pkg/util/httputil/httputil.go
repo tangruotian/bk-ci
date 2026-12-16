@@ -39,6 +39,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -62,36 +63,32 @@ type HttpClient struct {
 }
 
 type HttpResult struct {
-	Body         []byte
-	Status       int
-	Error        error
-	IgnoreDupLog bool
+	Body   []byte
+	Status int
+	Error  error
 }
 
-var client = newClientWithProxy()
+// 首次实际请求再创建连接池，确保先载入安装目录的私有 CA。
+var client = sync.OnceValue(NewClientWithProxy)
 
-// newClient 替换客户端，重置连接池
-func newClient() {
-	client = newClientWithProxy()
-}
-
-// newClientWithProxy 创建带代理感知的 HTTP 客户端。
+// NewClientWithProxy 创建带代理感知的 HTTP 客户端。
 // Transport.Proxy 使用闭包函数，每次请求时实时从 envs.FetchEnv 读取
 // HTTP_PROXY / HTTPS_PROXY，支持后台下发环境变量动态切换代理。
-func newClientWithProxy() *http.Client {
+func NewClientWithProxy() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = proxyFromAgentEnv
+	transport.Proxy = ProxyFromAgentEnv
 	return &http.Client{Transport: transport}
 }
 
-// proxyFromAgentEnv 根据请求 scheme 解析代理配置。
+// ProxyFromAgentEnv 根据请求 scheme 解析代理配置。
 // 优先读取 agent 环境变量，其次回退到 .agent.properties 中持久化的代理配置，
 // 最后再 fallback 到标准库 http.ProxyFromEnvironment。
 // 同时支持 NO_PROXY 排除规则。
-func proxyFromAgentEnv(req *http.Request) (*url.URL, error) {
-	httpProxy := fetchProxyEnv("HTTP_PROXY")
-	httpsProxy := fetchProxyEnv("HTTPS_PROXY")
-	noProxy := fetchProxyEnv("NO_PROXY")
+func ProxyFromAgentEnv(req *http.Request) (*url.URL, error) {
+	persisted := config.GAgentConfig.GetPersistedProxyEnvs()
+	httpProxy := fetchProxyEnv(config.KeyHTTPProxy, persisted)
+	httpsProxy := fetchProxyEnv(config.KeyHTTPSProxy, persisted)
+	noProxy := fetchProxyEnv(config.KeyNOProxy, persisted)
 
 	if httpProxy == "" && httpsProxy == "" {
 		return http.ProxyFromEnvironment(req)
@@ -115,37 +112,36 @@ func proxyFromAgentEnv(req *http.Request) (*url.URL, error) {
 	return proxyURL, nil
 }
 
+// ProxyEnvs returns the effective HTTP_PROXY/HTTPS_PROXY/NO_PROXY using the same
+// precedence as Agent requests (heartbeat envs first, then persisted config).
+func ProxyEnvs() map[string]string {
+	persisted := config.GAgentConfig.GetPersistedProxyEnvs()
+	result := make(map[string]string)
+	for _, key := range []string{config.KeyHTTPProxy, config.KeyHTTPSProxy, config.KeyNOProxy} {
+		if v := fetchProxyEnv(key, persisted); v != "" {
+			result[key] = v
+		}
+	}
+	return result
+}
+
 // fetchProxyEnv 读取代理相关配置：优先查环境变量，其次回退到 .agent.properties 中持久化的代理配置。
-func fetchProxyEnv(key string) string {
+func fetchProxyEnv(key string, persisted map[string]string) string {
+	if envs.GApiEnvVars == nil {
+		return strings.TrimSpace(persisted[key])
+	}
 	if v, ok := envs.FetchEnv(key); ok && v != "" {
 		return v
 	}
 	if v, ok := envs.FetchEnv(strings.ToLower(key)); ok && v != "" {
 		return v
 	}
-	return fetchProxyFromConfig(key)
-}
-
-func fetchProxyFromConfig(key string) string {
-	if config.GAgentConfig == nil {
-		return ""
-	}
-
-	switch key {
-	case config.KeyHTTPProxy:
-		return strings.TrimSpace(config.GAgentConfig.HTTPProxy)
-	case config.KeyHTTPSProxy:
-		return strings.TrimSpace(config.GAgentConfig.HTTPSProxy)
-	case config.KeyNOProxy:
-		return strings.TrimSpace(config.GAgentConfig.NOProxy)
-	default:
-		return ""
-	}
+	return strings.TrimSpace(persisted[key])
 }
 
 func NewHttpClient() *HttpClient {
 	return &HttpClient{
-		client:    client,
+		client:    client(),
 		header:    make(map[string]string),
 		formValue: make(map[string]string),
 	}
@@ -194,7 +190,7 @@ func (r *HttpClient) SetForm(key, value string) *HttpClient {
 	return r
 }
 
-func (r *HttpClient) Body(body interface{}, ignoreDupLog bool) *HttpClient {
+func (r *HttpClient) Body(body interface{}) *HttpClient {
 	if nil == body {
 		r.body = bytes.NewReader([]byte(""))
 		return r
@@ -209,20 +205,11 @@ func (r *HttpClient) Body(body interface{}, ignoreDupLog bool) *HttpClient {
 	}
 	r.body = bytes.NewReader(data)
 
-	if ignoreDupLog {
-		logs.Info(fmt.Sprintf("%s|body repeat as before skip", r.url))
-	} else {
-		logs.Info(fmt.Sprintf("%s|request body: %s", r.url, string(data)))
-	}
+	logs.Infof("%s|request body: %d bytes", r.url, len(data))
 	return r
 }
 
-type IgnoreDupLogResp struct {
-	Status int
-	Resp   string
-}
-
-func (r *HttpClient) Execute(ignoreDupLogResp *IgnoreDupLogResp) *HttpResult {
+func (r *HttpClient) Execute() *HttpResult {
 	result := new(HttpResult)
 	defer func() {
 		if err := recover(); err != nil {
@@ -252,8 +239,8 @@ func (r *HttpClient) Execute(ignoreDupLogResp *IgnoreDupLogResp) *HttpResult {
 	resp, err := r.client.Do(req)
 	if err != nil {
 		if os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
-			logs.Warn("http request time out, replace client")
-			newClient()
+			logs.Warn("http request time out, close idle connections")
+			r.client.CloseIdleConnections()
 			checkTimeOutExit(err)
 		}
 		result.Error = err
@@ -270,12 +257,7 @@ func (r *HttpClient) Execute(ignoreDupLogResp *IgnoreDupLogResp) *HttpResult {
 
 	result.Body = body
 	result.Status = resp.StatusCode
-	if ignoreDupLogResp != nil && resp.StatusCode == ignoreDupLogResp.Status && string(body) == ignoreDupLogResp.Resp {
-		result.IgnoreDupLog = true
-		logs.Info(fmt.Sprintf("%s|resp repeat as before skip", r.url))
-	} else {
-		logs.Info(fmt.Sprintf("%s|http status: %s, http respBody: %s", r.url, resp.Status, string(body)))
-	}
+	logs.Infof("%s|http status: %s, http respBody: %d bytes", r.url, resp.Status, len(body))
 
 	// 检查 http 错误异常
 	checkHttpStatusErr(resp.StatusCode, body)

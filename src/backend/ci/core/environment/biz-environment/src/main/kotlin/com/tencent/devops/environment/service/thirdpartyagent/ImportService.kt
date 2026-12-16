@@ -259,6 +259,7 @@ class ImportService @Autowired constructor(
         val nodeRecord = agentRecord.nodeId?.let {
             nodeDao.get(dslContext = dslContext, projectId = agentRecord.projectId, nodeId = it)
         }
+        check(agentRecord.status != AgentStatus.DELETE.status && nodeRecord?.nodeStatus != NodeStatus.DELETED.name)
         if (agentRecord.status == AgentStatus.IMPORT_OK.status) { // 忽略重复导入
             if (nodeRecord != null && nodeRecord.nodeStatus != NodeStatus.NORMAL.name) {
                 nodeDao.updateNodeStatus(
@@ -294,13 +295,15 @@ class ImportService @Autowired constructor(
                     ids = setOf(agentRecord.nodeId),
                     status = NodeStatus.NORMAL
                 )
-                thirdPartyAgentDao.updateStatus(
+                val changed = thirdPartyAgentDao.updateStatus(
                     dslContext = context,
                     id = agentRecord.id,
                     nodeId = agentRecord.nodeId,
                     projectId = projectId,
-                    status = AgentStatus.IMPORT_OK
+                    status = AgentStatus.IMPORT_OK,
+                    expectStatus = AgentStatus.fromStatus(agentRecord.status)
                 )
+                check(changed == 1) { "Agent status changed during import" }
             }
 
             return agentRecord.nodeId
@@ -340,7 +343,9 @@ class ImportService @Autowired constructor(
                 displayName = nodeStringId,
                 userId = userId
             )
-            val count = thirdPartyAgentDao.updateStatus(context, id, nodeId, projectId, AgentStatus.IMPORT_OK)
+            val count = thirdPartyAgentDao.updateStatus(
+                context, id, nodeId, projectId, AgentStatus.IMPORT_OK, AgentStatus.fromStatus(agentRecord.status)
+            )
             if (count != 1) {
                 LOG.warn("Fail to update the agent($id) to OK status")
                 throw ErrorCodeException(

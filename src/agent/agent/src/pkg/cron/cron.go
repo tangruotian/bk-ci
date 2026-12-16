@@ -69,8 +69,8 @@ func TryCleanFile() {
 		}
 	}()
 
-	cleanDumpFile(config.GAgentConfig.LogsKeepHours)
-	cleanLogFile(config.GAgentConfig.LogsKeepHours)
+	cleanDumpFile(config.Snapshot().LogsKeepHours)
+	cleanLogFile(config.Snapshot().LogsKeepHours)
 }
 
 func cleanDumpFile(timeBeforeInHours int) {
@@ -183,7 +183,7 @@ func CleanDebugContainer() {
 
 // 清理过期的调试容器
 func cleanDebugContainer() {
-	if !config.GAgentConfig.EnableDockerBuild {
+	if !config.Snapshot().EnableDockerBuild {
 		return
 	}
 	runner := dockercli.NewRunner(systemutil.GetWorkDir(), func(format string, args ...interface{}) {

@@ -34,6 +34,7 @@ import com.tencent.devops.common.api.util.JsonUtil
 import com.tencent.devops.common.api.util.PageUtil
 import com.tencent.devops.environment.model.AgentProps
 import com.tencent.devops.environment.pojo.EnvVar
+import com.tencent.devops.environment.pojo.enums.AgentTransportMode
 import com.tencent.devops.environment.pojo.enums.AgentType
 import com.tencent.devops.environment.pojo.thirdpartyagent.create.AgentPropsSource
 import com.tencent.devops.model.environment.tables.TEnvironmentThirdpartyAgent
@@ -171,7 +172,8 @@ class ThirdPartyAgentDao {
         status: Set<AgentStatus>,
         startId: Long,
         limit: Int = PageUtil.MAX_PAGE_SIZE,
-        agentType: AgentType?
+        agentType: AgentType?,
+        excludeV2: Boolean = false
     ): List<TEnvironmentThirdpartyAgentRecord> {
         with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
             val dsl = dslContext.selectFrom(this)
@@ -181,6 +183,9 @@ class ThirdPartyAgentDao {
                     }
                     where
                 }
+            if (excludeV2) {
+                dsl.and(TRANSPORT_MODE.isNull.or(TRANSPORT_MODE.ne(AgentTransportMode.WS_V2.name)))
+            }
             if (agentType != null) {
                 dsl.and(AGENT_TYPE.eq(agentType.name))
             }
@@ -320,7 +325,29 @@ class ThirdPartyAgentDao {
         agentRecode: TEnvironmentThirdpartyAgentRecord,
         preserveSource: Boolean = false
     ) {
-        with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
+        saveRecord(dslContext, agentRecode, preserveSource, activeOnly = false)
+    }
+
+    fun saveActiveAgent(
+        dslContext: DSLContext,
+        agentRecode: TEnvironmentThirdpartyAgentRecord,
+        preserveSource: Boolean
+    ): Boolean = saveRecord(dslContext, agentRecode, preserveSource, activeOnly = true) > 0
+
+    private fun saveRecord(
+        dslContext: DSLContext,
+        agentRecode: TEnvironmentThirdpartyAgentRecord,
+        preserveSource: Boolean,
+        activeOnly: Boolean
+    ): Int {
+        return with(TEnvironmentThirdpartyAgent.T_ENVIRONMENT_THIRDPARTY_AGENT) {
+            var condition = ID.eq(agentRecode.id)
+            if (activeOnly) {
+                condition = condition.and(PROJECT_ID.eq(agentRecode.projectId)).and(STATUS.ne(AgentStatus.DELETE.status))
+                if (agentRecode.status == AgentStatus.UN_IMPORT_OK.status) {
+                    condition = condition.and(STATUS.`in`(AgentStatus.UN_IMPORT.status, AgentStatus.UN_IMPORT_OK.status))
+                }
+            }
             if (preserveSource && agentRecode.changed(AGENT_PROPS)) {
                 // 心跳读记录后可能发生运维刷数，必须在写入时保留数据库中的最新来源。
                 val props = DSL.field(
@@ -330,7 +357,9 @@ class ThirdPartyAgentDao {
                     AGENT_PROPS
                 )
                 dslContext.update(this).set(agentRecode).set(AGENT_PROPS, props)
-                    .where(ID.eq(agentRecode.id)).execute()
+                    .where(condition).execute()
+            } else if (activeOnly) {
+                dslContext.update(this).set(agentRecode).where(condition).execute()
             } else {
                 dslContext.executeUpdate(agentRecode)
             }
