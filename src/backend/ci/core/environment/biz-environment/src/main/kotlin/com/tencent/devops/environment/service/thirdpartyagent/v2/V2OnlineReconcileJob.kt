@@ -39,6 +39,7 @@ import org.jooq.DSLContext
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
+import org.springframework.context.annotation.Conditional
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 
@@ -50,6 +51,7 @@ import org.springframework.stereotype.Component
  * - 单轮拟标记离线数超过当前 V2 在线总数 20%（且基数 >= 10）时触发熔断告警，暂停批量离线。
  */
 @Component
+@Conditional(EnvironmentGatewayConfigured::class)
 @ConditionalOnProperty(prefix = "agent.v2", name = ["enabled"], havingValue = "true", matchIfMissing = true)
 class V2OnlineReconcileJob @Autowired constructor(
     private val dslContext: DSLContext,

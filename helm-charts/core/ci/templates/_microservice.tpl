@@ -150,6 +150,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "bkci.names.fullname" $root }}-agent-gateway-runtime
                   key: AGW_{{ upper $name }}_TOKEN
+                  optional: true
             {{- end }}
             - name: MS_NAME
               value: {{ $name }}

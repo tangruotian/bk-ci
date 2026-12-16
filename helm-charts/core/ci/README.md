@@ -29,7 +29,7 @@ $ helm install bkci .
 
 ## Agent V2（可选）
 
-默认关闭。启用后，同一 release 会部署 Agent Gateway，并向 Environment、Dispatch 分别注入自己的调用凭据。网关镜像需单独构建并推送到可用的镜像仓库。
+默认关闭。启用后，同一 release 会部署 Agent Gateway，并向 Environment、Dispatch 分别注入自己的调用凭据。网关镜像需单独构建并推送到可用的镜像仓库。后台启动时不探测网关，缺少本服务的 Token 时跳过 V2 消费和定时任务。补齐 Secret 后滚动更新对应后台 Pod。
 
 ```yaml
 agentV2:

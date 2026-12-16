@@ -43,14 +43,26 @@ import org.springframework.amqp.core.AmqpAdmin
 import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer
 import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.beans.factory.annotation.Value
-import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Condition
+import org.springframework.context.annotation.ConditionContext
+import org.springframework.context.annotation.Conditional
 import org.springframework.context.annotation.Configuration
+import org.springframework.core.type.AnnotatedTypeMetadata
+
+// 只检查本服务的本地配置。启动期间不探测 Gateway，也不依赖 Rabbit 自动配置的注册顺序。
+internal class EnvironmentGatewayConfigured : Condition {
+    override fun matches(context: ConditionContext, metadata: AnnotatedTypeMetadata): Boolean {
+        val env = context.environment
+        val token = env.getProperty("agent.v2.gateway.environment-token")
+            ?: env.getProperty("agent.v2.gateway.service-token")
+        return !env.getProperty("agent.v2.gateway.url").isNullOrBlank() && !token.isNullOrBlank()
+    }
+}
 
 @Configuration
-// 组件扫描早于 RabbitAutoConfiguration，此时按 Bean 存在性判断会静默跳过整个消费配置。
-@ConditionalOnExpression("'\${agent.v2.gateway.url:}' != ''")
+@Conditional(EnvironmentGatewayConfigured::class)
 @ConditionalOnProperty(prefix = "agent.v2", name = ["enabled"], havingValue = "true", matchIfMissing = true)
 class AgentV2MqConfiguration {
 
